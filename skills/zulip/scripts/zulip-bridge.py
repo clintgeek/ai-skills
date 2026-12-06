@@ -57,6 +57,11 @@ STANDING_MAX_AGE = 30 * 24 * 3600
 YOLO_PER_HOUR = 6              # yolo turns per agent per hour
 DRAIN_SECONDS = 120            # on SIGTERM, how long a turn already running may finish
 FAMILIES = ("claude", "gemini", "codex")
+USAGE_MIN_GAP = 1800           # seconds between usage posts for one bucket ...
+USAGE_MIN_TURNS = 3            # ... and this many turns of work since the last one
+USAGE_IDLE = 4 * 3600          # or the first turn after this long without one
+USAGE_TIMEOUT = 30             # a usage command that takes longer than this is abandoned
+USAGE_PARSERS = ("claude", "agy")
 
 
 def log(*parts):
@@ -396,6 +401,78 @@ def clip(text, limit=MAX_POST_CHARS):
     return text[: limit - 60].rstrip() + "\n\n*(reply cut here: it was too long for one message)*"
 
 
+_CLAUDE_USAGE = re.compile(r"^(Current [^:\n]+?):\s*(\d+)% used(?:\s*·\s*resets\s+(.+?))?\s*$", re.MULTILINE)
+
+
+def format_usage(parse, stdout, bucket, now, note=""):
+    """Turn a usage command's output into the one Zulip message for a bucket.
+    Quota only: plan percentages (always "used"), reset times, and when it was
+    read. Returns None if the output cannot be read, so nothing is posted."""
+    rows = []
+    try:
+        if parse == "claude":
+            text = json.loads(stdout).get("result") or ""
+            rows = [(m.group(1), int(m.group(2)), (m.group(3) or "").strip()) for m in _CLAUDE_USAGE.finditer(text)]
+        elif parse == "agy":
+            data = json.loads(stdout)
+            for g in (((data.get("command") or {}).get("data") or {}).get("groups")) or []:
+                for b in g.get("buckets") or []:
+                    frac, reset = b.get("remaining_fraction"), str(b.get("reset_time") or "")
+                    if isinstance(frac, bool) or not isinstance(frac, (int, float)) or reset.startswith("1970"):
+                        continue        # a bucket that has never been touched has no reset time
+                    window = {"weekly": "week", "5h": "five hours"}.get(b.get("window"), b.get("window") or b.get("name"))
+                    rows.append((f"{g.get('name')} · {window}", round((1 - frac) * 100), reset.replace("T", " ").replace("Z", " UTC")))
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if not rows:
+        return None
+    stamp = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(now))
+    lines = [f"**{bucket}** — as of {stamp}"]
+    lines += [f"- {name}: **{pct}% used**" + (f" · resets {reset}" if reset else "") for name, pct, reset in rows]
+    if note:
+        lines.append(f"*{note}*")
+    return "\n".join(lines)
+
+
+def validate_usage(cfg):
+    """`usage` (top level): where the posts go and when. Each agent's own
+    `usage` block says how to read its quota. Absent means no tracking."""
+    out = []
+    top = cfg.get("usage")
+    agents = [(n, a["usage"]) for n, a in (cfg.get("agents") or {}).items()
+              if isinstance(a, dict) and a.get("usage") is not None]
+    if top is None:
+        return ["agents.%s.usage needs the top-level usage block (channel, topic)" % n for n, _ in agents]
+    if not isinstance(top, dict):
+        return ["usage must be an object"]
+    for k in ("channel", "topic"):
+        if not isinstance(top.get(k), str) or not top[k].strip():
+            out.append(f"usage.{k} must be text")
+    for k in ("min_gap_seconds", "min_turns", "idle_seconds"):
+        v = top.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1):
+            out.append(f"usage.{k} must be a whole number of at least 1")
+    seen = set()
+    for n, u in agents:
+        w = f"agents.{n}.usage"
+        if not isinstance(u, dict):
+            out.append(f"{w} must be an object")
+            continue
+        if not isinstance(u.get("bucket"), str) or not u["bucket"].strip():
+            out.append(f"{w}.bucket must name the quota bucket (e.g. Claude)")
+        elif u["bucket"] in seen:
+            out.append(f"{w}.bucket {u['bucket']!r} is already tracked by another agent: one post per bucket")
+        else:
+            seen.add(u["bucket"])
+        if not isinstance(u.get("command"), list) or not u["command"] or not all(isinstance(x, str) for x in u["command"]):
+            out.append(f"{w}.command must be a command list")
+        if u.get("parse") not in USAGE_PARSERS:
+            out.append(f"{w}.parse must be one of: " + ", ".join(USAGE_PARSERS))
+        if u.get("input") is not None and not isinstance(u["input"], str):
+            out.append(f"{w}.input must be text (sent to the command on stdin)")
+    return out
+
+
 def validate_config(cfg):
     """Returns a list of problems; empty means usable."""
     problems = []
@@ -438,6 +515,7 @@ def validate_config(cfg):
                 if not any("{out}" in str(p) for p in cmds.get(mode) or []):
                     problems.append(f"{where}: output is 'file' but the {mode} command has no {{out}}")
     problems += validate_standing_orders(cfg)
+    problems += validate_usage(cfg)
     return problems
 
 
@@ -568,6 +646,17 @@ class Zulip:
         })
         return res.get("messages", [])
 
+    def post_stream(self, channel, topic, text):
+        """A new channel message; returns its id."""
+        res = self.call("POST", "/messages", {"type": "stream", "to": channel, "topic": topic, "content": text})
+        return res.get("id")
+
+    def edit(self, message_id, text):
+        return self.call("PATCH", f"/messages/{int(message_id)}", {"content": text})
+
+    def delete(self, message_id):
+        return self.call("DELETE", f"/messages/{int(message_id)}")
+
     def reply(self, msg, text):
         if msg.get("type") == "stream":
             params = {"type": "stream", "to": msg["display_recipient"], "topic": msg.get("subject") or "", "content": text}
@@ -585,7 +674,7 @@ class State:
         self.path = os.path.expanduser(path)
         self.lock = threading.Lock()
         self.data = {"paused": [], "last_seen": {}, "sessions": {}, "stopped_at": {}, "order_turns": {},
-                     "consumed_approvals": {}, "yolo_times": {}}
+                     "consumed_approvals": {}, "yolo_times": {}, "usage": {}}
         try:
             with open(self.path) as f:
                 self.data.update(json.load(f))
@@ -669,6 +758,15 @@ class State:
             self.data["consumed_approvals"][name] = {}
             self._save()
 
+    def usage_record(self, name):
+        with self.lock:
+            return dict(self.data["usage"].get(name) or {})
+
+    def update_usage(self, name, **fields):
+        with self.lock:
+            self.data["usage"].setdefault(name, {}).update(fields)
+            self._save()
+
     def last_seen(self, name):
         with self.lock:
             return self.data["last_seen"].get(name)
@@ -695,7 +793,7 @@ class State:
 
 class Agent:
     def __init__(self, name, conf, owner_user_id, state, zulip=None, runner=None, clock=time.time, hive_names=(),
-                 delegators=()):
+                 delegators=(), usage_where=None):
         self.name = name
         self.conf = conf
         self.owner = owner_user_id
@@ -735,6 +833,9 @@ class Agent:
         self.yolo_timeout = int(conf.get("yolo_timeout", YOLO_TIMEOUT))
         self.max_yolo = int(conf.get("max_yolo_turns_per_hour", YOLO_PER_HOUR))
         self.envs = {WORKING: conf.get("working_env"), YOLO: conf.get("yolo_env")}
+        self.usage_conf = conf.get("usage")           # how to read this agent's quota; None = not tracked
+        self.usage_where = dict(usage_where or {})    # channel, topic, thresholds
+        self.usage_lock = threading.Lock()
 
     # ---- two-key hooks -----------------------------------------------------
     # The rules that decide WHETHER a yolo turn may start belong to
@@ -750,6 +851,75 @@ class Agent:
         """Room left under the hourly cap for yolo turns?"""
         now = self.clock() if now is None else now
         return len(self.state.yolo_times(self.name, now)) < self.max_yolo
+
+    # ---- quota tracking ----------------------------------------------------
+    # One post per quota bucket in usage.channel > usage.topic, edited in place.
+    # Read by the bridge, not the model: no tokens, and nothing to forget.
+
+    def usage_due(self, now, record):
+        """Is a fresh reading due? True on the first turn after a long idle
+        spell, or once enough time AND enough turns have passed since the last
+        post. `record` is State.usage_record() as it was BEFORE this turn."""
+        w = self.usage_where
+        idle = now - (record.get("last_turn") or 0) >= int(w.get("idle_seconds", USAGE_IDLE))
+        gap = now - (record.get("last_post") or 0) >= int(w.get("min_gap_seconds", USAGE_MIN_GAP))
+        busy = (record.get("turns") or 0) + 1 >= int(w.get("min_turns", USAGE_MIN_TURNS))
+        return idle or (gap and busy)
+
+    def note_turn_for_usage(self):
+        """Count this turn; start a background reading if one is due."""
+        if not self.usage_conf or not self.usage_where or self.stopping or self.draining:
+            return
+        now = self.clock()
+        record = self.state.usage_record(self.name)
+        due = self.usage_due(now, record)
+        self.state.update_usage(self.name, turns=(record.get("turns") or 0) + 1, last_turn=now)
+        if due:
+            threading.Thread(target=self.publish_usage, name=f"{self.name}-usage", daemon=True).start()
+
+    def publish_usage(self):
+        """Read the quota and update this bucket's post. Never raises, never
+        posts an error: a failed reading leaves the old post as it was."""
+        u = self.usage_conf
+        if not u or not self.usage_lock.acquire(blocking=False):
+            return False
+        try:
+            workdir = os.path.expanduser(self.conf.get("workdir", "~"))
+            proc = subprocess.run(u["command"], input=u.get("input"), capture_output=True, text=True,
+                                  timeout=USAGE_TIMEOUT, cwd=workdir if os.path.isdir(workdir) else None)
+            if proc.returncode != 0:
+                log(self.name, f"usage command exit {proc.returncode}; stderr tail: {(proc.stderr or '')[-300:]}")
+                return False
+            now = self.clock()
+            text = format_usage(u.get("parse"), proc.stdout, u["bucket"], now, u.get("note", ""))
+            if not text:
+                log(self.name, "usage output could not be read; nothing posted")
+                return False
+            where = self.usage_where
+            record = self.state.usage_record(self.name)
+            mid = record.get("msg_id")
+            new_id = mid
+            try:
+                if mid:
+                    self.zulip.edit(mid, text)
+                else:
+                    new_id = self.zulip.post_stream(where["channel"], where["topic"], text)
+            except Exception as e:
+                if not mid:
+                    raise
+                log(self.name, f"could not edit usage post #{mid} ({e!r}); posting a new one")
+                new_id = self.zulip.post_stream(where["channel"], where["topic"], text)
+                try:
+                    self.zulip.delete(mid)
+                except Exception:
+                    pass        # an old post left behind is better than none
+            self.state.update_usage(self.name, msg_id=new_id, last_post=now, turns=0)
+            return True
+        except Exception as e:
+            log(self.name, f"usage reading failed: {e!r}")
+            return False
+        finally:
+            self.usage_lock.release()
 
     # ---- intake -----------------------------------------------------------
 
@@ -902,6 +1072,7 @@ class Agent:
             ok, reply, session = False, "", None
         finally:
             done.set()
+            self.note_turn_for_usage()
 
         if self.state.paused(self.name):
             return False  # stopped mid-turn: say nothing more
@@ -1139,7 +1310,7 @@ def main():
     for a in cfg["agents"].values():
         hive_names |= set(a.get("callsigns", []))
     agents = [Agent(n, cfg["agents"][n], cfg["owner_user_id"], state, hive_names=hive_names,
-                    delegators=cfg.get("delegators", [])) for n in names]
+                    delegators=cfg.get("delegators", []), usage_where=cfg.get("usage")) for n in names]
 
     def shutdown(*_):
         log("stopping")

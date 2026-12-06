@@ -1034,5 +1034,229 @@ class TwoKeyConfig(unittest.TestCase):
             self.assertTrue(zb.validate_config(c), bad)
 
 
+import json as _json
+
+CLAUDE_OUT = _json.dumps({"result": (
+    "You are currently using your subscription to power your Claude Code usage\n\n"
+    "Current session: 2% used · resets Dec 6, 8:29pm (America/Chicago)\n"
+    "Current week (all models): 5% used · resets Dec 13, 1:59pm (America/Chicago)\n"
+    "Current week (Fable): 9% used · resets Dec 13, 1:59pm (America/Chicago)\n\n"
+    "What's contributing to your usage?\nLast 24h · 702 requests\n  97%  Review sessions active over many hours")})
+
+
+def _bucket(name, window, frac, reset):
+    return {"id": name, "name": name, "window": window, "remaining_fraction": frac, "reset_time": reset}
+
+
+AGY_OUT = _json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+    {"name": "Gemini Models", "buckets": [_bucket("w", "weekly", 0.7235, "2026-12-13T07:43:13Z"),
+                                          _bucket("h", "5h", 0.95, "2026-12-07T01:45:57Z")]},
+    {"name": "Claude and GPT models", "buckets": [_bucket("w", "weekly", 1.0, "1970-01-01T00:00:00Z")]}]}}})
+
+
+class UsageFormat(unittest.TestCase):
+    NOW = 1_000_000.0
+
+    def test_claude_quota_lines_become_one_message(self):
+        t = zb.format_usage("claude", CLAUDE_OUT, "Claude", self.NOW, "shared by Server and Mac")
+        self.assertIn("**Claude** — as of", t)
+        self.assertIn("- Current session: **2% used** · resets Dec 6, 8:29pm (America/Chicago)", t)
+        self.assertIn("- Current week (all models): **5% used**", t)
+        self.assertIn("- Current week (Fable): **9% used**", t)
+        self.assertIn("*shared by Server and Mac*", t)
+        self.assertNotIn("requests", t)                      # the advice section is not quota
+
+    def test_agy_remaining_becomes_used_and_untouched_buckets_are_left_out(self):
+        t = zb.format_usage("agy", AGY_OUT, "Gemini / AGY", self.NOW)
+        self.assertIn("- Gemini Models · week: **28% used** · resets 2026-12-13 07:43:13 UTC", t)
+        self.assertIn("- Gemini Models · five hours: **5% used**", t)
+        self.assertNotIn("Claude and GPT", t)
+        self.assertNotIn("1970-01-01 00:00:00", t)
+
+    def test_unreadable_output_gives_nothing_to_post(self):
+        for parse, out in (("claude", "not json"), ("claude", "{}"), ("claude", '{"result": "no quota here"}'),
+                           ("agy", "{}"), ("agy", "[]"), ("agy", "garbage"), ("claude", "null")):
+            self.assertIsNone(zb.format_usage(parse, out, "X", self.NOW), (parse, out))
+
+    def test_a_bad_fraction_is_skipped_not_fatal(self):
+        bad = _json.loads(AGY_OUT)
+        bad["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = "lots"
+        t = zb.format_usage("agy", _json.dumps(bad), "G", self.NOW)
+        self.assertNotIn("week", t)
+        self.assertIn("five hours", t)
+
+
+class UsageZulip(FakeZulip):
+    def __init__(self):
+        super().__init__()
+        self.created, self.edits, self.deleted, self.fail_edit = [], [], [], False
+
+    def post_stream(self, channel, topic, text):
+        self.created.append((channel, topic, text))
+        return 900 + len(self.created)
+
+    def edit(self, message_id, text):
+        if self.fail_edit:
+            raise OSError("edit refused")
+        self.edits.append((message_id, text))
+
+    def delete(self, message_id):
+        self.deleted.append(message_id)
+
+
+WHERE = {"channel": "agents", "topic": "usage", "min_gap_seconds": 1800, "min_turns": 3, "idle_seconds": 14400}
+
+
+def usage_agent(stdout=CLAUDE_OUT, code=0, **conf):
+    cmd = ["sh", "-c", f"printf %s '{stdout}'; exit {code}"] if "'" not in stdout else None
+    tmp = tempfile.mkdtemp()
+    script = os.path.join(tmp, "usage.sh")
+    with open(script, "w") as f:
+        f.write(f"#!/bin/sh\ncat <<'EOF'\n{stdout}\nEOF\nexit {code}\n")
+    os.chmod(script, 0o755)
+    base = {"zuliprc": "unused", "callsigns": ["Qwen"], "channels": [], "workdir": tmp,
+            "commands": {"working": ["true"], "readonly": ["true"]},
+            "usage": {"bucket": "Claude", "command": [script], "parse": "claude"}}
+    base.update(conf)
+    clock = Clock()
+    a = zb.Agent("qwen", base, OWNER, zb.State(os.path.join(tmp, "state.json")), zulip=UsageZulip(),
+                 runner=lambda m, p, k: (True, "ok", None), clock=clock, usage_where=WHERE)
+    a.info["user_id"] = QWEN
+    a.test_clock = clock
+    return a
+
+
+class UsageTracker(unittest.TestCase):
+    def test_due_matrix(self):
+        a = usage_agent()
+        n = 1_000_000.0
+        fresh = {"last_post": n - 60, "last_turn": n - 30, "turns": 0}
+        self.assertFalse(a.usage_due(n, fresh))                                         # recent post, one turn
+        self.assertFalse(a.usage_due(n, dict(fresh, last_post=n - 3600, turns=1)))      # enough time, too few turns
+        self.assertTrue(a.usage_due(n, dict(fresh, last_post=n - 3600, turns=2)))       # time and turns
+        self.assertFalse(a.usage_due(n, dict(fresh, last_post=n - 100, turns=50)))      # turns but too soon
+        self.assertTrue(a.usage_due(n, dict(fresh, last_turn=n - 5 * 3600, last_post=n - 100)))   # first after idle
+        self.assertTrue(a.usage_due(n, {}))                                             # the very first turn
+
+    def test_first_reading_posts_and_the_next_edits_the_same_post(self):
+        a = usage_agent()
+        self.assertTrue(a.publish_usage())
+        self.assertEqual(len(a.zulip.created), 1)
+        self.assertEqual(a.zulip.created[0][:2], ("agents", "usage"))
+        mid = a.state.usage_record("qwen")["msg_id"]
+        self.assertTrue(a.publish_usage())
+        self.assertEqual(len(a.zulip.created), 1)
+        self.assertEqual(a.zulip.edits[0][0], mid)
+        self.assertEqual(a.state.usage_record("qwen")["turns"], 0)
+
+    def test_the_post_id_survives_a_restart(self):
+        a = usage_agent(); a.publish_usage()
+        again = zb.State(a.state.path)
+        self.assertEqual(again.usage_record("qwen")["msg_id"], a.state.usage_record("qwen")["msg_id"])
+
+    def test_a_refused_edit_posts_afresh_and_removes_the_old_post(self):
+        a = usage_agent(); a.publish_usage()
+        old = a.state.usage_record("qwen")["msg_id"]
+        a.zulip.fail_edit = True
+        self.assertTrue(a.publish_usage())
+        self.assertEqual(len(a.zulip.created), 2)
+        self.assertEqual(a.zulip.deleted, [old])
+        self.assertNotEqual(a.state.usage_record("qwen")["msg_id"], old)
+
+    def test_a_failing_or_unreadable_command_posts_nothing(self):
+        for kw in ({"code": 3}, {"stdout": "not json"}):
+            a = usage_agent(**kw)
+            self.assertFalse(a.publish_usage())
+            self.assertEqual((a.zulip.created, a.zulip.edits), ([], []))
+            self.assertEqual(a.state.usage_record("qwen"), {})
+
+    def test_a_missing_command_does_not_raise(self):
+        a = usage_agent()
+        a.usage_conf = dict(a.usage_conf, command=["/nonexistent/usage-cmd"])
+        self.assertFalse(a.publish_usage())
+
+    def test_an_agent_without_usage_config_does_nothing(self):
+        a = usage_agent(); a.usage_conf = None
+        self.assertFalse(a.publish_usage())
+        a.note_turn_for_usage()
+        self.assertEqual(a.state.usage_record("qwen"), {})
+
+    def test_turns_are_counted_and_a_reading_starts_only_when_due(self):
+        a = usage_agent()
+        started = []
+        a.publish_usage = lambda: started.append(1)
+
+        def turn(after):
+            a.test_clock.t += after
+            a.note_turn_for_usage()
+            time.sleep(0.05)
+
+        turn(60)                                            # the first turn ever: due
+        self.assertEqual(len(started), 1)
+        a.state.update_usage("qwen", last_post=a.test_clock.t, turns=0)      # its reading finished
+        turn(60); turn(60); turn(60)                        # three turns, but only minutes later
+        self.assertEqual(len(started), 1)
+        turn(1800)                                          # time is up and 4 turns have happened
+        self.assertEqual(len(started), 2)
+        a.state.update_usage("qwen", last_post=a.test_clock.t, turns=0)
+        turn(5 * 3600)                                      # the first turn after a long rest
+        self.assertEqual(len(started), 3)
+
+    def test_a_real_turn_triggers_the_reading_in_the_background(self):
+        a = usage_agent()
+        a.handle(msg(1, OWNER, "Qwen: hello")); drain(a)
+        deadline = time.time() + 5
+        while not a.zulip.created and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(a.zulip.created), 1)
+
+    def test_a_draining_or_stopping_agent_starts_no_reading(self):
+        a = usage_agent(); a.draining = True
+        a.note_turn_for_usage()
+        self.assertEqual(a.state.usage_record("qwen"), {})
+
+    def test_two_readings_at_once_do_not_double_post(self):
+        a = usage_agent()
+        a.usage_lock.acquire()
+        self.assertFalse(a.publish_usage())
+        a.usage_lock.release()
+        self.assertEqual(a.zulip.created, [])
+
+
+class UsageConfig(unittest.TestCase):
+    def cfg(self, **top):
+        c = {"owner_user_id": OWNER,
+             "usage": {"channel": "agents", "topic": "usage", **top},
+             "agents": {"alpha": {"zuliprc": "x", "callsigns": ["Alpha"],
+                                  "commands": {"working": ["c"], "readonly": ["c"]},
+                                  "usage": {"bucket": "Claude", "command": ["claude", "-p"], "parse": "claude", "input": "/usage"}}}}
+        return c
+
+    def test_a_good_usage_config_is_accepted(self):
+        self.assertEqual(zb.validate_config(self.cfg()), [])
+
+    def test_no_usage_anywhere_is_fine(self):
+        c = self.cfg(); del c["usage"]; del c["agents"]["alpha"]["usage"]
+        self.assertEqual(zb.validate_config(c), [])
+
+    def test_an_agent_usage_block_needs_the_top_level_one(self):
+        c = self.cfg(); del c["usage"]
+        self.assertTrue(any("top-level usage" in p for p in zb.validate_config(c)))
+
+    def test_bad_values_are_refused(self):
+        self.assertTrue(zb.validate_config(self.cfg(min_turns=0)))
+        self.assertTrue(zb.validate_config(self.cfg(idle_seconds=True)))
+        c = self.cfg(); c["usage"]["channel"] = ""
+        self.assertTrue(zb.validate_config(c))
+        for patch in ({"parse": "csv"}, {"command": []}, {"command": "claude"}, {"bucket": ""}, {"input": 5}):
+            c = self.cfg(); c["agents"]["alpha"]["usage"].update(patch)
+            self.assertTrue(zb.validate_config(c), patch)
+
+    def test_one_post_per_bucket(self):
+        c = self.cfg()
+        c["agents"]["beta"] = dict(c["agents"]["alpha"], callsigns=["Beta"])
+        self.assertTrue(any("one post per bucket" in p for p in zb.validate_config(c)))
+
+
 if __name__ == "__main__":
     unittest.main()

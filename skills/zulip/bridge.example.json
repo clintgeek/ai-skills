@@ -4,6 +4,8 @@
   "owner_user_id": 0,
 
   "_hive_names": "Every agent name and callsign in the hive, on ANY machine. `hive stop <name>` is left to that agent; any other word after `hive stop` stops everyone here. An agent that hears a whole channel also stays out of an owner message addressed to another name on this list, so list each agent's own names under its `callsigns` too.",
+  "_usage": "Optional quota tracker. One post per quota bucket in usage.channel > usage.topic, edited in place by the bridge (no model, no tokens). A reading is taken after a turn when min_gap_seconds AND min_turns have passed since the last post, or on the first turn after idle_seconds without one. Each agent that owns a bucket gets its own `usage` block below.",
+  "usage": {"channel": "agents", "topic": "usage", "min_gap_seconds": 1800, "min_turns": 3, "idle_seconds": 14400},
   "hive_names": ["alpha", "beta", "manager", "qwen"],
 
   "_delegators": "Numeric Zulip user ids of bots allowed to pass on the owner's orders (usually one manager bot). A delegator's message that names an agent and contains [order #<id>] starts a WORKING turn if message <id> is the owner's, in the same channel and topic, and under 12 hours old. Leave empty and only the owner can start work.",
