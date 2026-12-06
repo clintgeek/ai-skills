@@ -20,6 +20,7 @@ import argparse
 import base64
 import collections
 import configparser
+import hashlib
 import json
 import os
 import re
@@ -50,6 +51,12 @@ HOUR = 3600
 
 WORKING = "working"
 READONLY = "readonly"
+YOLO = "yolo"                  # only ever started by the two-key rule, never by classify()
+YOLO_TIMEOUT = 300             # seconds; a yolo turn is short on purpose
+STANDING_MAX_AGE = 30 * 24 * 3600
+YOLO_PER_HOUR = 6              # yolo turns per agent per hour
+DRAIN_SECONDS = 120            # on SIGTERM, how long a turn already running may finish
+FAMILIES = ("claude", "gemini", "codex")
 
 
 def log(*parts):
@@ -223,6 +230,15 @@ def classify(msg, agent, owner_user_id):
     return None
 
 
+def proposal_hash(content):
+    """First 8 hex digits of the SHA-256 of a message's text (line ends and
+    outer blank space ignored). It is shown beside every message the bridge
+    quotes, so an approval can name exactly the text it approved, and a
+    message edited afterwards no longer matches."""
+    text = (content or "").replace("\r\n", "\n").strip()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
 _ORDER_REF = re.compile(r"\[order\s+#(\d+)\]", re.IGNORECASE)
 
 
@@ -289,7 +305,7 @@ def build_prompt(agent_name, mode, msgs, owner_user_id, background=(), order=Non
     def show(m):
         name = " ".join(str(m.get("sender_full_name") or "").split()).replace("---", "-")
         text = [QUOTE_PREFIX + line for line in (m.get("content") or "").splitlines()] or [QUOTE_PREFIX]
-        return [f"--- message #{m.get('id')} from {name} ({who(m)}) ---"] + text
+        return [f"--- message #{m.get('id')} from {name} ({who(m)}) sha:{proposal_hash(m.get('content'))} ---"] + text
 
     lines = [
         f"You are {agent_name}. This turn was started by the zulip-bridge, not by a person at a terminal.",
@@ -412,13 +428,88 @@ def validate_config(cfg):
         for mode in (WORKING, READONLY):
             if not isinstance(cmds.get(mode), list) or not cmds.get(mode):
                 problems.append(f"{where}.commands.{mode} must be a command list")
+        if YOLO in cmds and (not isinstance(cmds[YOLO], list) or not cmds[YOLO]):
+            problems.append(f"{where}.commands.yolo must be a command list")
+        problems += validate_two_key(cfg, name, a, cmds, user_id)
         if a.get("output", "stdout") not in ("stdout", "file", "json"):
             problems.append(f"{where}.output must be stdout, file or json")
         if a.get("output") == "file":
-            for mode in (WORKING, READONLY):
+            for mode in (WORKING, READONLY) + ((YOLO,) if YOLO in cmds else ()):
                 if not any("{out}" in str(p) for p in cmds.get(mode) or []):
                     problems.append(f"{where}: output is 'file' but the {mode} command has no {{out}}")
+    problems += validate_standing_orders(cfg)
     return problems
+
+
+def _env_problem(where, label, env):
+    if env is None:
+        return None
+    if not isinstance(env, dict) or not all(isinstance(k, str) and k and isinstance(v, str) for k, v in env.items()):
+        return f"{where}.{label} must be an object of text values (environment variables set for that turn)"
+    return None
+
+
+def validate_two_key(cfg, name, a, cmds, user_id):
+    """Config rules for the yolo tier. An agent with no commands.yolo has no
+    yolo tier, so nothing here applies to it beyond the optional env blocks.
+    A yolo command needs a family, and at least one reviewer of another family
+    (hive_families maps a reviewer bot's numeric id to its family), none of them
+    the agent itself or the owner. Without that the tier could never be unlocked
+    by anyone but the agent: refuse to start rather than run half-guarded."""
+    where = f"agents.{name}"
+    out = []
+    for label in ("working_env", "yolo_env"):
+        bad = _env_problem(where, label, a.get(label))
+        if bad:
+            out.append(bad)
+    for label, floor in (("yolo_timeout", 1), ("max_yolo_turns_per_hour", 1)):
+        v = a.get(label)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < floor):
+            out.append(f"{where}.{label} must be a whole number of at least {floor}")
+    fam = a.get("family")
+    if fam is not None and fam not in FAMILIES:
+        out.append(f"{where}.family must be one of: " + ", ".join(FAMILIES))
+    if YOLO not in cmds:
+        return out
+    if fam is None:
+        out.append(f"{where}.family is required when commands.yolo is set")
+    hf = cfg.get("hive_families")
+    if not isinstance(hf, dict) or not hf or not all(
+            str(k).isdigit() and int(k) > 0 and v in FAMILIES for k, v in hf.items()):
+        out.append("hive_families must map reviewer bot user ids (as text) to a family when any agent has commands.yolo")
+        return out
+    if str(cfg.get("owner_user_id")) in hf:
+        out.append("the owner does not belong in hive_families")
+    if fam in FAMILIES and not any(v != fam for v in hf.values()):
+        out.append(f"{where}: no reviewer of another family than {fam} is listed in hive_families")
+    return out
+
+
+def validate_standing_orders(cfg):
+    """standing_orders: owner messages that keep authorising a scope of work
+    for a while, so a routine push does not wait for the owner each time.
+    Each needs the message id, a scope in words and an expiry (epoch seconds)
+    no more than 30 days after the config was written... checked at use, too."""
+    out = []
+    so = cfg.get("standing_orders", [])
+    if not isinstance(so, list):
+        return ["standing_orders must be a list"]
+    for i, e in enumerate(so):
+        w = f"standing_orders[{i}]"
+        if not isinstance(e, dict):
+            out.append(f"{w} must be an object")
+            continue
+        mid = e.get("message_id")
+        if isinstance(mid, bool) or not isinstance(mid, int) or mid <= 0:
+            out.append(f"{w}.message_id must be the numeric id of the owner's message")
+        if not isinstance(e.get("scope"), str) or not e["scope"].strip():
+            out.append(f"{w}.scope must say in words what the order covers")
+        exp = e.get("expires_at")
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp <= 0:
+            out.append(f"{w}.expires_at must be a time (epoch seconds)")
+        elif exp - time.time() > STANDING_MAX_AGE:
+            out.append(f"{w}.expires_at is more than 30 days away")
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -493,7 +584,8 @@ class State:
     def __init__(self, path):
         self.path = os.path.expanduser(path)
         self.lock = threading.Lock()
-        self.data = {"paused": [], "last_seen": {}, "sessions": {}, "stopped_at": {}, "order_turns": {}}
+        self.data = {"paused": [], "last_seen": {}, "sessions": {}, "stopped_at": {}, "order_turns": {},
+                     "consumed_approvals": {}, "yolo_times": {}}
         try:
             with open(self.path) as f:
                 self.data.update(json.load(f))
@@ -537,6 +629,44 @@ class State:
             mine[str(order_id)] = mine.get(str(order_id), 0) + 1
             for old in sorted(mine, key=int)[:-200]:     # orders expire; keep the newest
                 del mine[old]
+            self._save()
+
+    def consume_approval(self, name, proposal_id, now, keep=500):
+        """Mark a proposal as used, atomically and BEFORE its yolo turn starts,
+        so a crash or a restart can never run it twice. False if it was already
+        used (the caller must not start the turn)."""
+        with self.lock:
+            used = self.data["consumed_approvals"].setdefault(name, {})
+            if str(proposal_id) in used:
+                return False
+            used[str(proposal_id)] = now
+            for old in sorted(used, key=int)[:-keep]:
+                del used[old]
+            self._save()
+            return True
+
+    def approval_used(self, name, proposal_id):
+        with self.lock:
+            return str(proposal_id) in self.data["consumed_approvals"].get(name, {})
+
+    def yolo_times(self, name, now, window=HOUR):
+        with self.lock:
+            return [t for t in self.data["yolo_times"].get(name, []) if now - t < window]
+
+    def count_yolo_turn(self, name, now, window=HOUR):
+        """Record a yolo turn; persisted, so a restart does not reset the cap."""
+        with self.lock:
+            kept = [t for t in self.data["yolo_times"].get(name, []) if now - t < window]
+            kept.append(now)
+            self.data["yolo_times"][name] = kept
+            self._save()
+
+    def void_approvals(self, name):
+        """hive stop: nothing proposed or approved before it may run later. The
+        stop time (stopped_at) already voids them by date; this also forgets
+        the used ids, which cannot matter after it."""
+        with self.lock:
+            self.data["consumed_approvals"][name] = {}
             self._save()
 
     def last_seen(self, name):
@@ -599,6 +729,27 @@ class Agent:
         self.child = None
         self.child_lock = threading.Lock()
         self.stopping = False
+        self.draining = False          # SIGTERM: take nothing new, finish what is running
+        self.running = 0               # turns in flight (a lock-free counter is fine: one worker)
+        self.family = conf.get("family")
+        self.yolo_timeout = int(conf.get("yolo_timeout", YOLO_TIMEOUT))
+        self.max_yolo = int(conf.get("max_yolo_turns_per_hour", YOLO_PER_HOUR))
+        self.envs = {WORKING: conf.get("working_env"), YOLO: conf.get("yolo_env")}
+
+    # ---- two-key hooks -----------------------------------------------------
+    # The rules that decide WHETHER a yolo turn may start belong to
+    # two_key_rules (written and tested separately). The plumbing they need is
+    # here: has_yolo(), yolo_allowed() for the hourly cap, and State's
+    # consume_approval(). Nothing calls a yolo turn yet: classify() never
+    # returns YOLO, and run_turn() refuses it unless start_yolo() vouched for it.
+
+    def has_yolo(self):
+        return bool((self.conf.get("commands") or {}).get(YOLO))
+
+    def yolo_allowed(self, now=None):
+        """Room left under the hourly cap for yolo turns?"""
+        now = self.clock() if now is None else now
+        return len(self.state.yolo_times(self.name, now)) < self.max_yolo
 
     # ---- intake -----------------------------------------------------------
 
@@ -611,6 +762,8 @@ class Agent:
         message is recent; an older one is returned as {"action": "missed"}
         for the caller to report, and nothing is run.
         """
+        if self.draining:
+            return None        # not marked seen: after the restart it is caught up like any missed message
         mid = msg.get("id")
         if mid is not None:
             if mid in self.handled:
@@ -669,6 +822,7 @@ class Agent:
         if verb == "stop":
             self.state.set_paused(self.name, True)
             self.state.set_stopped_at(self.name, max(self.clock(), msg.get("timestamp") or 0))
+            self.state.void_approvals(self.name)
             with self.wake:
                 self.pending.clear()
             self.kill_child()
@@ -698,6 +852,18 @@ class Agent:
             return batch, mode, order
 
     def run_turn(self, batch, mode, order=None):
+        if mode == YOLO:
+            # Not wired yet, on purpose: the approval rules and the yolo prompt
+            # come next, and until they exist no path may reach this command.
+            log(self.name, "yolo turn requested but the two-key rules are not wired in; refused")
+            return False
+        self.running += 1
+        try:
+            return self._run_turn(batch, mode, order)
+        finally:
+            self.running -= 1
+
+    def _run_turn(self, batch, mode, order=None):
         now = self.clock()
         self.turn_times = recent(self.turn_times, now, HOUR)
         last = batch[-1]
@@ -788,15 +954,16 @@ class Agent:
                 return False, "", None
             self.child = subprocess.Popen(
                 cmd, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, start_new_session=True,
+                text=True, start_new_session=True, env=self.turn_env(mode),
             )
             child = self.child
         try:
-            stdout, stderr = child.communicate(prompt, timeout=self.timeout)
+            limit = self.yolo_timeout if mode == YOLO else self.timeout
+            stdout, stderr = child.communicate(prompt, timeout=limit)
         except subprocess.TimeoutExpired:
             self.kill_child()
             child.communicate()
-            log(self.name, f"turn timed out after {self.timeout}s")
+            log(self.name, f"turn timed out after {limit}s")
             return False, "", None
         finally:
             with self.child_lock:
@@ -814,6 +981,38 @@ class Agent:
         reply, session = extract_reply(conf.get("output", "stdout"), stdout, out_text, conf.get("json_keys") or {})
         log(self.name, f"turn done, {len(reply)} characters")
         return True, reply, session
+
+    def turn_env(self, mode):
+        """The environment a turn's program starts with: the bridge's own, plus
+        this mode's overrides (working_env / yolo_env). An empty value unsets
+        the variable. Read-only turns get no overrides.
+
+        This is a speed bump, not a wall: a program running as the same unix
+        user can still reach that user's ssh keys and the docker socket. The
+        wall is a separate user for the working tier."""
+        extra = self.envs.get(mode)
+        if not extra:
+            return None
+        env = dict(os.environ)
+        for k, v in extra.items():
+            if v == "":
+                env.pop(k, None)
+            else:
+                env[k] = v
+        return env
+
+    def drain(self, seconds=DRAIN_SECONDS):
+        """SIGTERM: stop taking messages, let queued and running turns finish
+        for up to `seconds`, then return whether everything finished."""
+        self.draining = True
+        end = time.time() + seconds
+        while time.time() < end:
+            with self.wake:
+                idle = not self.pending and self.running == 0
+            if idle:
+                return True
+            time.sleep(0.5)
+        return False
 
     def kill_child(self):
         with self.child_lock:
@@ -949,7 +1148,20 @@ def main():
             a.kill_child()
         os._exit(0)
 
-    signal.signal(signal.SIGTERM, shutdown)
+    def drain_then_stop(*_):
+        # systemd's TimeoutStopSec must exceed DRAIN_SECONDS (it defaults to 90s:
+        # set TimeoutStopSec=150 in the unit) or it will kill us mid-drain.
+        log(f"SIGTERM: taking no new messages; letting running turns finish (up to {DRAIN_SECONDS}s)")
+        threading.Thread(target=finish_drain, daemon=True).start()
+
+    def finish_drain():
+        results = [(a.name, a.drain()) for a in agents]
+        for n, ok in results:
+            if not ok:
+                log(n, "turn still running at the end of the drain; cut off")
+        shutdown()
+
+    signal.signal(signal.SIGTERM, drain_then_stop)
     signal.signal(signal.SIGINT, shutdown)
 
     for a in agents:
