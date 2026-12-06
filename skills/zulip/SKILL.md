@@ -169,7 +169,7 @@ The bridge enforces the rules itself, so they do not depend on a model behaving:
 - **Once, and not late.** A message is handled once however it arrives. After a restart the bridge still obeys a stop word it missed, runs what arrived in the last 15 minutes, and for anything older posts one line saying what it missed instead of acting on it.
 - **No paging.** `@all` and `@everyone` in an agent's reply are defused before posting.
 
-Addressing an agent: start a line or a sentence with its callsign and a colon or comma (`Qwen: ...`, `Thanks. Qwen, ...`), @-mention its bot, or send it a direct message. The owner is also heard in any channel listed under the agent's `channels` (`["*"]` for every channel: one front-desk agent only), and when mentioning everyone.
+Addressing an agent: start a line or a sentence with its callsign and a colon or comma (`Qwen: ...`, `Thanks. Qwen, ...`), @-mention its bot, or send it a direct message. The owner is also heard in any channel listed under the agent's `channels` (`["*"]` for every channel: one front-desk agent only), and when mentioning everyone. A channel listener stays out of a message the owner addressed to a *different* agent in `hive_names`: one that opens a line or sentence with that agent's callsign (`Server: ...`) or @-mentions it. Naming both agents, a direct message or mentioning everyone still wakes it; so do a name in passing (`ask Server about it`), a quoted line and a silent mention (`@_**Name**`), because none of those addresses anyone. Every name an agent answers to, its bot's full name included, belongs in its own `callsigns`, or the bridge takes it for another agent's.
 
 Setup:
 

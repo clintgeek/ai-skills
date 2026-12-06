@@ -456,6 +456,35 @@ class EveryChannel(unittest.TestCase):
 
 
 
+class FrontDeskLeavesOtherAgentsMail(unittest.TestCase):
+    def ran(self, content, **kw):
+        a = make_agent(channels=["*"])
+        a.handle(msg(1, OWNER, content, channel="anything", **kw))
+        drain(a)
+        return len(a.calls)
+
+    def test_other_names_get_a_pattern_at_start_up(self):
+        a = make_agent(channels=["*"])
+        self.assertNotIn("qwen", a.info["other_names"])
+        self.assertTrue(a.info["other_pattern"].search("Alpha: go"))
+        self.assertFalse(a.info["other_pattern"].search("Qwen: go"))
+
+    def test_a_message_addressed_to_another_agent_starts_nothing(self):
+        for text in ("Alpha: deploy it", "Beta, deploy it", "**Manager:** deploy it", "Thanks. Alpha: deploy it",
+                     "@**Alpha** deploy it", "@**beta|44** deploy it"):
+            self.assertEqual(self.ran(text), 0, text)
+
+    def test_unaddressed_and_joint_messages_still_start_a_turn(self):
+        for text in ("what broke overnight?", "Alpha: build. Qwen: review", "ask Alpha about it",
+                     "> Alpha: deploy it\nwhy did it say that?", "it said `Alpha: no`", "fyi @_**Alpha** did it"):
+            self.assertEqual(self.ran(text), 1, text)
+
+    def test_direct_messages_and_everyone_mentions_still_start_a_turn(self):
+        self.assertEqual(self.ran("Alpha: oops wrong window", dm=True), 1)
+        self.assertEqual(self.ran("Alpha: and @**all**", flags=["wildcard_mentioned"]), 1)
+        self.assertEqual(self.ran("@**Alpha** and you", flags=["mentioned"]), 1)
+
+
 class PassedOnOrders(unittest.TestCase):
     """The manager wakes an agent on the owner's behalf: "[order #M]"."""
 

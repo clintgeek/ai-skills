@@ -552,5 +552,94 @@ class LongerFences(unittest.TestCase):
         self.assertIn("Qwen: real", zb.own_words("````\nquoted\n````\nQwen: real"))
 
 
+class OtherAgentPattern(unittest.TestCase):
+    def setUp(self):
+        self.p = zb.other_agent_pattern({"server", "server claude", "mac", "qwen"})
+
+    def hit(self, text):
+        return bool(self.p.search(zb.own_words(text)))
+
+    def test_callsign_forms_address_the_other_agent(self):
+        for text in ("Server: do x", "Mac, do x", "**Qwen:** do x", "Thanks. Server: do x",
+                     "first line\nserver: do x", "Server Claude: do x", "@Server: do x"):
+            self.assertTrue(self.hit(text), text)
+
+    def test_active_mentions_address_the_other_agent_anywhere(self):
+        for text in ("@**Server Claude** do x", "@**Qwen|12** do x", "can you look, @**Mac**?"):
+            self.assertTrue(self.hit(text), text)
+
+    def test_a_name_in_passing_addresses_nobody(self):
+        for text in ("ask Server about it", "I think Server, or Mac, broke it", "the Server: line is wrong",
+                     "Servers: are down", "@**Server Aggy** do x", "@**Macintosh** do x"):
+            self.assertFalse(self.hit(text), text)
+
+    def test_quotes_code_and_silent_mentions_address_nobody(self):
+        for text in ("> Server: do x\nwhat did that mean?", "```\nServer: do x\n```\nsee above",
+                     "it printed `Server: do x`", "`@**Qwen**` is how you ping", "fyi @_**Mac** did this",
+                     "> @**Mac** do x\nold news"):
+            self.assertFalse(self.hit(text), text)
+
+    def test_no_names_means_no_pattern(self):
+        self.assertIsNone(zb.other_agent_pattern(set()))
+        self.assertIsNone(zb.other_agent_pattern([""]))
+
+
+class ChannelListenerLeavesOtherAgentsMail(unittest.TestCase):
+    """classify() for an agent that hears every channel (a front desk)."""
+    TURN = {"action": "turn", "mode": zb.WORKING, "from_owner": True}
+
+    def setUp(self):
+        self.agent = make_agent()
+        self.agent["channels"] = {"*"}
+        self.agent["other_names"] = {"server", "mac", "alpha"}
+
+    def verdict(self, content, **kw):
+        return zb.classify(make_msg(content, **kw), self.agent, OWNER_ID)
+
+    def test_unaddressed_talk_is_heard(self):
+        self.assertEqual(self.verdict("so where are we on this?"), self.TURN)
+
+    def test_a_message_to_another_agent_is_left_alone(self):
+        for text in ("Server: restart it", "Mac, your turn", "**Server:** go", "Thanks. Server: go",
+                     "@**Mac** go", "@**Server|31** go"):
+            self.assertIsNone(self.verdict(text), text)
+
+    def test_naming_both_agents_wakes_this_one(self):
+        self.assertEqual(self.verdict("Server: build it. Qwen: review it"), self.TURN)
+        self.assertEqual(self.verdict("@**Server** and you too", flags=["mentioned"]), self.TURN)
+
+    def test_everyone_mention_wakes_this_one_even_beside_a_callsign(self):
+        self.assertEqual(self.verdict("Server: and @**all** listen", flags=["wildcard_mentioned"]), self.TURN)
+
+    def test_a_direct_message_is_always_this_agents(self):
+        self.assertEqual(self.verdict("Server: is what I typed by mistake", msg_type="private"), self.TURN)
+
+    def test_names_in_passing_quotes_and_silent_mentions_are_heard(self):
+        for text in ("ask Server about it", "> Server: do x\nwhat was that?", "it said `Mac: no`",
+                     "fyi @_**Mac** did this"):
+            self.assertEqual(self.verdict(text), self.TURN, text)
+
+    def test_a_named_channel_listener_follows_the_same_rule(self):
+        self.agent["channels"] = {"qwenroom"}
+        self.assertIsNone(self.verdict("Server: restart it", channel="qwenroom"))
+        self.assertEqual(self.verdict("hello", channel="qwenroom"), self.TURN)
+
+    def test_a_precompiled_pattern_is_used_when_given(self):
+        self.agent["other_pattern"] = zb.other_agent_pattern({"beta"})
+        self.assertEqual(self.verdict("Server: restart it"), self.TURN)
+        self.assertIsNone(self.verdict("Beta: restart it"))
+
+    def test_no_other_names_means_everything_is_heard(self):
+        del self.agent["other_names"]
+        self.assertEqual(self.verdict("Server: restart it"), self.TURN)
+
+    def test_hive_stop_for_everyone_still_lands(self):
+        self.assertEqual(self.verdict("Server: hive stop now"), {"action": "hive", "verb": "stop"})
+
+    def test_longest_callsign_is_tried_first(self):
+        p = zb.callsign_pattern(["Server", "Server Claude"])
+        self.assertEqual(p.search("Server Claude: hi").group(0), "Server Claude:")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -65,11 +65,34 @@ def callsign_pattern(callsigns):
     followed by a colon or a comma: "Qwen: do x", "Thanks. Qwen, do x",
     "**Qwen:** do x", "@Qwen: do x". "ask qwen about it" does not.
     Search it in own_words(content), never in the raw message."""
-    names = "|".join(re.escape(c) for c in callsigns if c)
+    names = _alternation(callsigns)
     if not names:
         return None
     return re.compile(
         r"(?im)(?:^|[.!?]\s+)[\s*_@]*(?:" + names + r")\*{0,2}\s*[:,]"
+    )
+
+
+def _alternation(names):
+    """The names as one regex alternation, longest first, so "Server Claude"
+    is tried before "Server"."""
+    return "|".join(re.escape(n) for n in sorted({n for n in names if n}, key=lambda n: (-len(n), n)))
+
+
+def other_agent_pattern(names):
+    """Did the sender address a DIFFERENT agent? True of a message that opens a
+    line or a sentence with one of `names` (the callsign rule above), or that
+    @-mentions one anywhere: "@**Name**" or "@**Name|12**". A silent mention
+    ("@_**Name**") pages nobody, so it does not count, and neither does a name
+    in passing ("ask Server about it"). An agent that hears a whole channel
+    stays out of a message that was plainly sent to someone else.
+    Search it in own_words(content), never in the raw message."""
+    alt = _alternation(names)
+    if not alt:
+        return None
+    return re.compile(
+        r"(?im)(?:(?:^|[.!?]\s+)[\s*_@]*(?:" + alt + r")\*{0,2}\s*[:,]"
+        r"|@\*\*(?:" + alt + r")(?:\|\d+)?\*\*)"
     )
 
 
@@ -145,7 +168,9 @@ def classify(msg, agent, owner_user_id):
     `agent` needs: name, user_id, callsigns, channels (lower-cased names where
     every owner message is for this agent; "*" means every channel), pattern
     (from callsign_pattern), and optionally other_names (lower-cased names of
-    the other agents in the hive, so "hive stop <them>" is left to them).
+    the other agents in the hive, so "hive stop <them>" is left to them, and so
+    is an owner message in this agent's channel that addresses one of them)
+    and other_pattern (other_agent_pattern(other_names); built here if absent).
     """
     sender = msg.get("sender_id")
     if sender is None or sender == agent["user_id"]:
@@ -173,7 +198,15 @@ def classify(msg, agent, owner_user_id):
         in_own_channel = isinstance(channel, str) and (
             "*" in agent["channels"] or channel.lower() in agent["channels"]
         )
-        if addressed or in_own_channel or "wildcard_mentioned" in flags:
+        # Hearing a whole channel is for talk that names nobody. A message the
+        # owner addressed to another agent is that agent's, unless it names
+        # this one too or mentions everyone.
+        addressed_to_other = False
+        if in_own_channel and not addressed:
+            other = agent["other_pattern"] if "other_pattern" in agent else other_agent_pattern(
+                agent.get("other_names") or ())
+            addressed_to_other = bool(other and other.search(own_words(content)))
+        if addressed or "wildcard_mentioned" in flags or (in_own_channel and not addressed_to_other):
             return {"action": "turn", "mode": WORKING, "from_owner": True}
         return None
 
@@ -551,6 +584,7 @@ class Agent:
         }
         mine = {name.lower()} | {c.lower() for c in self.callsigns}
         self.info["other_names"] = {str(n).lower() for n in hive_names} - mine
+        self.info["other_pattern"] = other_agent_pattern(self.info["other_names"])
         self.info["delegators"] = {d for d in delegators if isinstance(d, int) and not isinstance(d, bool)}
         self.background = int(conf.get("background_messages", BACKGROUND_MESSAGES))
         self.handled = collections.OrderedDict()   # message ids already dealt with

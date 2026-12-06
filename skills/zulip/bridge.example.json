@@ -3,7 +3,7 @@
 
   "owner_user_id": 0,
 
-  "_hive_names": "Every agent name and callsign in the hive, on ANY machine. `hive stop <name>` is left to that agent; any other word after `hive stop` stops everyone here.",
+  "_hive_names": "Every agent name and callsign in the hive, on ANY machine. `hive stop <name>` is left to that agent; any other word after `hive stop` stops everyone here. An agent that hears a whole channel also stays out of an owner message addressed to another name on this list, so list each agent's own names under its `callsigns` too.",
   "hive_names": ["alpha", "beta", "manager", "qwen"],
 
   "_delegators": "Numeric Zulip user ids of bots allowed to pass on the owner's orders (usually one manager bot). A delegator's message that names an agent and contains [order #<id>] starts a WORKING turn if message <id> is the owner's, in the same channel and topic, and under 12 hours old. Leave empty and only the owner can start work.",
@@ -30,7 +30,7 @@
       "_about": "A CLI that prints one JSON object with its reply and a session id it can resume. The inner list is optional: it is added only when a session id is known. The prompt arrives on standard input; for a CLI that only takes it as an argument, add \"-p={prompt}\" (attached, so the text can never be read as a flag).",
       "zuliprc": "~/.config/zulip/bots/<agent>.zuliprc",
       "callsigns": ["Example"],
-      "_channels": "Channels where every message from the owner is for this agent, named or not. [\"*\"] means every channel the bot is subscribed to: use it for one front-desk agent only.",
+      "_channels": "Channels where every message from the owner is for this agent, named or not. [\"*\"] means every channel the bot is subscribed to: use it for one front-desk agent only. A message that addresses another agent in `hive_names` (callsign at the start of a line or sentence, or an @-mention) is left to that agent.",
       "channels": ["<channel-name>"],
       "max_turns_per_hour": 30,
       "turn_timeout": 600,
