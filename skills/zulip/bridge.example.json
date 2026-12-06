@@ -27,7 +27,7 @@
     },
 
     "example-json-agent": {
-      "_about": "A CLI that prints one JSON object with its reply and a session id it can resume. The inner list is optional: it is added only when a session id is known.",
+      "_about": "A CLI that prints one JSON object with its reply and a session id it can resume. The inner list is optional: it is added only when a session id is known. The prompt arrives on standard input; for a CLI that only takes it as an argument, add \"-p={prompt}\" (attached, so the text can never be read as a flag).",
       "zuliprc": "~/.config/zulip/bots/<agent>.zuliprc",
       "callsigns": ["Example"],
       "_channels": "Channels where every message from the owner is for this agent, named or not. [\"*\"] means every channel the bot is subscribed to: use it for one front-desk agent only.",

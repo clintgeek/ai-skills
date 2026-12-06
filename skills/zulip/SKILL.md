@@ -181,7 +181,7 @@ chmod 600 ~/.config/zulip/bridge.json     # the bridge refuses a config others c
 ~/.ai/skills/zulip/scripts/zulip-bridge.py --only <agent>     # run in the foreground first
 ```
 
-Each agent has two command lines, `working` and `readonly`. The bridge writes the message to the program's standard input and takes the reply from standard output, from a file (`"output": "file"`, with `{out}` in both commands; the file is a private temporary file outside `workdir`, removed after the turn) or from one JSON object (`"output": "json"`). Make the `readonly` line one that truly cannot change anything, and give the `working` line only what you accept happening with nobody watching: the two command lines are the agent's whole permission set.
+Each agent has two command lines, `working` and `readonly`. The bridge writes the message to the program's standard input (or, for a program that cannot read it there, puts it in the argument that contains `{prompt}`, e.g. `"-p={prompt}"`; no shell is involved, and a prompt too large for one argument loses its background first) and takes the reply from standard output, from a file (`"output": "file"`, with `{out}` in both commands; the file is a private temporary file outside `workdir`, removed after the turn) or from one JSON object (`"output": "json"`). Make the `readonly` line one that truly cannot change anything, and give the `working` line only what you accept happening with nobody watching: the two command lines are the agent's whole permission set.
 
 Run it as a service once it behaves in the foreground: a `systemd --user` unit on Linux (with `loginctl enable-linger`), a `launchd` LaunchAgent on macOS. Send its standard error to a log file.
 

@@ -44,6 +44,7 @@ CATCH_UP_FETCH = 100           # how many missed messages are looked at
 ORDER_MAX_AGE = 12 * 3600      # an owner's order can be passed on for this long
 ORDER_CLOCK_SLACK = 120        # an order may look this many seconds "in the future" (clocks differ)
 ORDER_MAX_TURNS = 10           # working turns one order can start, per agent
+ARG_PROMPT_MAX = 100_000       # bytes; one command-line argument cannot be much larger
 BACKGROUND_MESSAGES = 10       # earlier messages of the topic shown to a woken agent
 HOUR = 3600
 
@@ -683,6 +684,8 @@ class Agent:
             except Exception as e:
                 log(self.name, f"could not read the topic's earlier messages: {e!r}")
         prompt = build_prompt(self.display, mode, batch, self.owner, background=background, order=order)
+        if background and self.prompt_as_argument(mode) and len(prompt.encode()) > ARG_PROMPT_MAX:
+            prompt = build_prompt(self.display, mode, batch, self.owner, order=order)   # drop the background
         acked = threading.Event()
         done = threading.Event()
 
@@ -712,6 +715,11 @@ class Agent:
         self._post(last, clip(quiet(reply)))
         return True
 
+    def prompt_as_argument(self, mode):
+        """True when the program takes the prompt as an argument ({prompt} in
+        its command) instead of reading it from standard input."""
+        return "{prompt}" in json.dumps((self.conf.get("commands") or {}).get(mode) or [])
+
     def _run_program(self, mode, prompt, key):
         conf = self.conf
         workdir = os.path.expanduser(conf.get("workdir", "~"))
@@ -733,6 +741,12 @@ class Agent:
             "session": self.state.session(self.name, key) or "",
             "model": (conf.get("models") or {}).get("standard", ""),
         }
+        if self.prompt_as_argument(mode):
+            prompt = prompt.replace("\x00", "")
+            if len(prompt.encode()) > ARG_PROMPT_MAX:
+                log(self.name, "the prompt is too large to pass as an argument; turn not started")
+                return False, "", None
+            values["prompt"], prompt = prompt, ""
         cmd = build_command(conf["commands"][mode], values)
         log(self.name, f"turn start ({mode}) in {key[1]} > {key[2]}: {cmd[0]}")
         with self.child_lock:

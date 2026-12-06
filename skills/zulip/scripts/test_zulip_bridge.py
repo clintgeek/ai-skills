@@ -744,6 +744,49 @@ class ResumeFromAPhone(unittest.TestCase):
         self.assertIsNone(zb.parse_hive_command("hive resume, ok?"))
 
 
+class PromptAsAnArgument(unittest.TestCase):
+    """For a program that cannot read its prompt from standard input."""
+
+    PROG = "import sys; print('arg' if 'time the build' in sys.argv[1] else 'no-arg', 'stdin:%d' % len(sys.stdin.read()))"
+
+    def agent(self, prog=None):
+        a = make_agent(workdir=tempfile.mkdtemp(), commands={
+            "working": [sys.executable, "-c", prog or self.PROG, "-p={prompt}"], "readonly": ["false"]})
+        a.runner = a._run_program
+        return a
+
+    def test_the_prompt_goes_in_the_argument_and_not_on_stdin(self):
+        a = self.agent()
+        a.handle(msg(1, OWNER, "Qwen: time the build {and} keep $HOME; `braces` as typed")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "arg stdin:0")
+
+    def test_the_text_arrives_exactly_with_no_shell_in_between(self):
+        a = self.agent("import sys; print(sys.argv[1].count(chr(123) + 'x' + chr(125) + ' $(id) ; rm -rf \"q\"'))")
+        a.handle(msg(1, OWNER, 'Qwen: {x} $(id) ; rm -rf "q"')); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "1")
+
+    def test_a_prompt_too_large_for_an_argument_loses_its_background_first(self):
+        a = self.agent("import sys; print('bg' if 'old chatter' in sys.argv[1] else 'no-bg', len(sys.argv[1]) < 100000)")
+        a.zulip.thread = [msg(i, OTHER_BOT, "old chatter " + "x" * 9000, topic="t") for i in range(1, 30)]
+        a.background = 29
+        a.handle(msg(50, OWNER, "Qwen: time the build", topic="t")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "no-bg True")
+
+    def test_small_background_is_kept(self):
+        a = self.agent("import sys; print('bg' if 'old chatter' in sys.argv[1] else 'no-bg')")
+        a.zulip.thread = [msg(1, OTHER_BOT, "old chatter", topic="t")]
+        a.handle(msg(50, OWNER, "Qwen: time the build", topic="t")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "bg")
+
+    def test_a_message_too_large_on_its_own_is_a_failed_turn_not_a_crash(self):
+        a = self.agent()
+        m1 = [msg(i, OWNER, "Qwen: " + "y" * 9900, topic="t") for i in range(1, 13)]
+        for m in m1:
+            a.handle(m)
+        drain(a)
+        self.assertIn("failed", a.zulip.posts[-1][1])
+
+
 class Config(unittest.TestCase):
     def good(self, **agent):
         a = {"zuliprc": "x", "callsigns": ["Qwen"], "commands": {"working": ["run"], "readonly": ["run"]}}
