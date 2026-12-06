@@ -1338,5 +1338,67 @@ class DrainEdges(unittest.TestCase):
         self.assertFalse(a.state.paused("qwen"))
 
 
+class UsageTimer(unittest.TestCase):
+    def agent(self, every=300):
+        a = usage_agent()
+        a.usage_conf = dict(a.usage_conf, refresh_seconds=every)
+        return a
+
+    def test_no_refresh_setting_means_no_timer(self):
+        a = usage_agent()
+        self.assertIsNone(a.refresh_wait(a.clock()))
+
+    def test_the_wait_counts_from_the_last_post(self):
+        a = self.agent(300)
+        n = a.clock()
+        a.state.update_usage("qwen", last_post=n - 100)
+        self.assertAlmostEqual(a.refresh_wait(n), 200)
+        a.state.update_usage("qwen", last_post=n - 301)
+        self.assertLess(a.refresh_wait(n), 0)
+
+    def test_a_failed_attempt_is_not_retried_at_once(self):
+        a = self.agent(300)
+        n = a.clock()
+        a._usage_tried = n - 10                  # tried 10 s ago and nothing was posted
+        self.assertAlmostEqual(a.refresh_wait(n), 290)
+
+    def test_the_timer_reads_without_any_turn(self):
+        a = self.agent(300)
+        calls = []
+
+        def fake():
+            calls.append(1)
+            a.stopping = True                    # one reading is enough for the test
+            return True
+        a.publish_usage = fake
+        a.refresh_forever()
+        self.assertEqual(len(calls), 1)
+
+    def test_the_timer_stamps_each_attempt_so_a_failure_waits_its_turn(self):
+        a = self.agent(300)
+
+        def fail():
+            a.stopping = True
+            return False                          # nothing posted, state untouched
+        a.publish_usage = fail
+        a.refresh_forever()
+        self.assertEqual(a._usage_tried, a.clock())
+        self.assertAlmostEqual(a.refresh_wait(a.clock()), 300)
+
+    def test_the_timer_stops_when_draining(self):
+        a = self.agent(300)
+        a.draining = True
+        a.publish_usage = lambda: self.fail("read while draining")
+        a.refresh_forever()
+
+    def test_refresh_seconds_must_be_sensible(self):
+        c = UsageConfig().cfg()
+        c["agents"]["alpha"]["usage"]["refresh_seconds"] = 300
+        self.assertEqual(zb.validate_config(c), [])
+        for bad in (0, 5, True, "300", 12.5):
+            c["agents"]["alpha"]["usage"]["refresh_seconds"] = bad
+            self.assertTrue(zb.validate_config(c), bad)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -468,6 +468,9 @@ def validate_usage(cfg):
             out.append(f"{w}.command must be a command list")
         if u.get("parse") not in USAGE_PARSERS:
             out.append(f"{w}.parse must be one of: " + ", ".join(USAGE_PARSERS))
+        r = u.get("refresh_seconds")
+        if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 30):
+            out.append(f"{w}.refresh_seconds must be a whole number of at least 30")
         if u.get("input") is not None and not isinstance(u["input"], str):
             out.append(f"{w}.input must be text (sent to the command on stdin)")
     return out
@@ -836,6 +839,7 @@ class Agent:
         self.usage_conf = conf.get("usage")           # how to read this agent's quota; None = not tracked
         self.usage_where = dict(usage_where or {})    # channel, topic, thresholds
         self.usage_lock = threading.Lock()
+        self._usage_tried = 0
 
     # ---- two-key hooks -----------------------------------------------------
     # The rules that decide WHETHER a yolo turn may start belong to
@@ -876,6 +880,31 @@ class Agent:
         self.state.update_usage(self.name, turns=(record.get("turns") or 0) + 1, last_turn=now)
         if due:
             threading.Thread(target=self.publish_usage, name=f"{self.name}-usage", daemon=True).start()
+
+    def refresh_wait(self, now):
+        """Seconds until the next timed reading is due (<= 0: due now), or None
+        if this bucket has no usage.refresh_seconds. Counts from the later of
+        the last post and the last attempt, so a failing command is retried at
+        the same pace instead of in a tight loop."""
+        every = (self.usage_conf or {}).get("refresh_seconds")
+        if not every:
+            return None
+        record = self.state.usage_record(self.name)
+        last = max(record.get("last_post") or 0, self._usage_tried)
+        return last + every - now
+
+    def refresh_forever(self):
+        """For a bucket whose reading costs nothing: read it on a timer, turns
+        or no turns, so the post is never stale while the agent sits idle."""
+        while not self.stopping and not self.draining:
+            wait = self.refresh_wait(self.clock())
+            if wait is None:
+                return
+            if wait <= 0:
+                self._usage_tried = self.clock()
+                self.publish_usage()
+                continue
+            time.sleep(min(wait, 5))
 
     def publish_usage(self):
         """Read the quota and update this bucket's post. Never raises, never
@@ -1369,6 +1398,8 @@ def main():
     for a in agents:
         threading.Thread(target=a.work_forever, name=f"{a.name}-work", daemon=True).start()
         threading.Thread(target=a.listen_forever, name=f"{a.name}-listen", daemon=True).start()
+        if (a.usage_conf or {}).get("refresh_seconds"):
+            threading.Thread(target=a.refresh_forever, name=f"{a.name}-usage-timer", daemon=True).start()
     log("zulip-bridge running:", ", ".join(names))
     while True:
         time.sleep(3600)
