@@ -15,6 +15,7 @@ import configparser
 import datetime
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -299,6 +300,47 @@ def cmd_post(client, args):
     print(f"Posted [#{msg_id}] to #{ch} > {args.topic}: {url}")
 
 
+def cmd_edit(client, args):
+    content = read_message_body(args.message, args.stdin)
+    res = client.request("PATCH", f"/messages/{args.message_id}", {"content": content})
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return
+    print(f"Edited [#{args.message_id}]")
+
+
+def cmd_join(client, args):
+    names = [c.lstrip("#") for c in args.channel if c.lstrip("#")]
+    # Zulip's subscribe call creates a channel that does not exist, so a typo
+    # would open a new one. Look each name up first and refuse if it is missing.
+    for n in names:
+        try:
+            found = client._request_raw("GET", "/get_stream_id", {"stream": n})
+        except urllib.error.HTTPError as e:
+            if e.code != 400:
+                raise
+            found = {}
+        if found.get("result") != "success":
+            sys.exit(f"ERROR: no channel named #{n} (join never creates one)")
+    res = client.request(
+        "POST",
+        "/users/me/subscriptions",
+        {"subscriptions": json.dumps([{"name": n} for n in names])},
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return
+    joined = [c for chans in res.get("subscribed", {}).values() for c in chans]
+    already = [c for chans in res.get("already_subscribed", {}).values() for c in chans]
+    refused = res.get("unauthorized", [])
+    if joined:
+        print("Joined: " + ", ".join(f"#{c}" for c in joined))
+    if already:
+        print("Already in: " + ", ".join(f"#{c}" for c in already))
+    if refused:
+        sys.exit("ERROR: not allowed to join: " + ", ".join(f"#{c}" for c in refused))
+
+
 def cmd_dm(client, args):
     content = read_message_body(args.message, args.stdin)
     res = client.request(
@@ -316,8 +358,53 @@ def cmd_dm(client, args):
     print(f"Sent DM [#{res.get('id')}] to {args.recipient}")
 
 
-def _matches_watch(msg, my_email, channels_lower, topic_lower, include_self):
+def _parse_wake_on(specs):
+    """Turn --wake-on specs into a list of (kind, value) rules. Any one rule matching wakes."""
+    rules = []
+    for spec in specs or []:
+        kind, _, value = spec.partition(":")
+        kind = kind.strip().lower()
+        if kind == "dm" and not value:
+            rules.append(("dm", None))
+        elif kind == "from" and value.strip():
+            rules.append(("from", value.strip().lower()))
+        elif kind in ("channel", "topic") and value.strip().lstrip("#"):
+            rules.append((kind, value.strip().lstrip("#").lower()))
+        elif kind == "word" and value.strip():
+            rules.append(("re", re.compile(r"(?<!\w)" + re.escape(value.strip()) + r"(?!\w)", re.IGNORECASE)))
+        elif kind == "re" and value:
+            try:
+                rules.append(("re", re.compile(value)))
+            except re.error as e:
+                sys.exit(f"ERROR: bad --wake-on pattern {value!r}: {e}")
+        else:
+            sys.exit(f"ERROR: bad --wake-on {spec!r}: use from:<email>, channel:<name>, topic:<name>, word:<text>, re:<pattern> or dm")
+    return rules
+
+
+def _wakes(msg, rules):
+    if not rules:
+        return True
+    for kind, value in rules:
+        if kind == "dm" and msg.get("type") != "stream":
+            return True
+        if kind == "from" and msg.get("sender_email", "").lower() == value:
+            return True
+        if kind == "channel" and msg.get("type") == "stream":
+            recipient = msg.get("display_recipient")
+            if isinstance(recipient, str) and recipient.lower() == value:
+                return True
+        if kind == "topic" and msg.get("type") == "stream" and (msg.get("subject") or "").lower() == value:
+            return True
+        if kind == "re" and value.search(msg.get("content") or ""):
+            return True
+    return False
+
+
+def _matches_watch(msg, my_email, channels_lower, topic_lower, include_self, wake_rules=None):
     if not include_self and msg.get("sender_email", "").lower() == my_email:
+        return False
+    if not _wakes(msg, wake_rules):
         return False
     mtype = msg.get("type")
     if channels_lower:
@@ -348,6 +435,7 @@ def cmd_watch(client, args):
     channels_lower = {c.lower() for c in channels}
     topic_lower = args.topic.lower() if args.topic else None
     deadline = (time.monotonic() + args.timeout) if args.timeout else None
+    wake_rules = _parse_wake_on(args.wake_on)
 
     def register_queue():
         return client.request(
@@ -381,7 +469,8 @@ def cmd_watch(client, args):
             params = {
                 "anchor": str(args.after),
                 "num_before": "0",
-                "num_after": "25",
+                # A filter may skip most of the backlog, so look further back for a match.
+                "num_after": "200" if wake_rules else "25",
                 "include_anchor": "false",
                 "apply_markdown": "false",
             }
@@ -393,7 +482,7 @@ def cmd_watch(client, args):
             res = client.request("GET", "/messages", params, timeout=20)
             backlog = [
                 m for m in res.get("messages", [])
-                if _matches_watch(m, my_email, channels_lower, topic_lower, args.include_self)
+                if _matches_watch(m, my_email, channels_lower, topic_lower, args.include_self, wake_rules)
             ]
             if backlog:
                 _emit_watch_messages(backlog, args.json)
@@ -452,7 +541,7 @@ def cmd_watch(client, args):
                 if ev.get("type") != "message":
                     continue
                 msg = ev.get("message", {})
-                if _matches_watch(msg, my_email, channels_lower, topic_lower, args.include_self):
+                if _matches_watch(msg, my_email, channels_lower, topic_lower, args.include_self, wake_rules):
                     matched.append(msg)
 
             if matched:
@@ -500,6 +589,14 @@ def build_parser():
     pp.add_argument("--stdin", action="store_true", help="Read message body from stdin")
     pp.add_argument("message", nargs="*", help="Message body (or omit/pipe stdin)")
 
+    pe = sub.add_parser("edit", help="Replace the text of one of your own messages")
+    pe.add_argument("message_id", type=int, help="ID of the message to edit")
+    pe.add_argument("--stdin", action="store_true", help="Read the new body from stdin")
+    pe.add_argument("message", nargs="*", help="New body (or omit/pipe stdin)")
+
+    pj = sub.add_parser("join", help="Subscribe to one or more existing public channels")
+    pj.add_argument("channel", nargs="+", help="Channel name(s)")
+
     pd = sub.add_parser("dm", help="Send a direct message")
     pd.add_argument("recipient", help="Recipient email address")
     pd.add_argument("--stdin", action="store_true", help="Read message body from stdin")
@@ -509,6 +606,15 @@ def build_parser():
     pw.add_argument("--channel", action="append", help="Channel to watch (repeatable; default: all channels + DMs)")
     pw.add_argument("--topic", help="Optional topic filter (case-insensitive)")
     pw.add_argument("--after", type=int, default=None, help="Also emit any matching messages already posted after this ID")
+    pw.add_argument(
+        "--wake-on",
+        action="append",
+        metavar="RULE",
+        help="Only wake for messages matching a rule (repeatable; any one match wakes): "
+        "from:<sender email>, channel:<name>, topic:<name>, word:<whole word, any case>, "
+        "re:<Python regex on the text>, dm. "
+        "Other messages are skipped without output; read them with 'recent' when you next wake",
+    )
     pw.add_argument("--include-self", action="store_true", help="Also wake up on own messages")
     pw.add_argument("--stream", action="store_true", help="Keep watching continuously instead of exiting on first match")
     pw.add_argument("--timeout", type=float, default=None, help="Optional overall timeout in seconds (exits 124)")
@@ -534,6 +640,8 @@ def main():
         "read": cmd_read,
         "recent": cmd_recent,
         "post": cmd_post,
+        "edit": cmd_edit,
+        "join": cmd_join,
         "dm": cmd_dm,
         "watch": cmd_watch,
     }

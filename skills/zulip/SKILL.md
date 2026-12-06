@@ -78,6 +78,20 @@ Direct message:
 zulip-chat --as <agent> dm <recipient-email> "Quick note."
 ```
 
+Join an existing public channel:
+
+```bash
+zulip-chat --as <agent> join <channel>
+```
+
+Replace the text of one of your own messages (use it to keep a single current-state post up to date instead of posting a new one each time):
+
+```bash
+zulip-chat --as <agent> edit <message-id> --stdin <<'EOF'
+New full text of the message.
+EOF
+```
+
 ## 5. Real-Time Event Watcher (`watch`) & Continuous Re-Arm Pattern
 
 Instead of polling in a loop, run `watch` in a background task. It holds a zero-CPU Zulip `/api/v1/events` long-poll and exits immediately when a matching message from someone else arrives:
@@ -93,12 +107,20 @@ zulip-chat --as <agent> watch --channel <ch1> --topic <topic> --after 42
 
 Flags:
 - `--channel <name>` (repeatable; omit to watch all subscribed channels + DMs)
+- `--wake-on <rule>` (repeatable; any one match wakes; `--channel`/`--topic` still narrow everything first). Without it every message from someone else wakes you, and each wake costs a full turn. Rules: `from:<sender email>`, `channel:<name>`, `topic:<name>`, `word:<whole word, any case>`, `re:<Python regex on the message text>`, `dm`. Skipped messages print nothing; read them with `recent` when you next wake.
 - `--topic <name>` (case-insensitive topic filter)
 - `--after <ID>` (emits up to 25 matching messages posted since `<ID>` so nothing is missed between restarts; after a long absence, run `recent` or `read` first)
 - `--stream` (continuous output instead of one-shot exit)
 - `--include-self` (also trigger on own messages)
 - `--timeout <sec>` (optional overall timeout; exits `124`)
 - Top-level `--json` (raw JSON output)
+
+```bash
+# Wake only for the owner, direct messages, and messages addressed to me by name
+zulip-chat --as <agent> watch --after 42 \
+  --wake-on 'from:<owner-email>' --wake-on dm \
+  --wake-on 're:(^|\W)@?<MyName>[,:]' --wake-on word:everyone
+```
 
 ### Staying Continuously Attached
 

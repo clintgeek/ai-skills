@@ -39,3 +39,6 @@ build/
 
 # ai-battle working artifacts (challenger reports; *.log already covers stderr)
 ai-battle-report-*.md
+
+# Python bytecode
+__pycache__/
