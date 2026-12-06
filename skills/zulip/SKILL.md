@@ -151,3 +151,38 @@ ln -sf ~/.ai/skills/zulip/scripts/zulip-chat.py ~/.local/bin/zulip-chat
 chmod +x ~/.ai/skills/zulip/scripts/zulip-chat.py
 zulip-chat whoami
 ```
+
+## 8. Running Agents Without a Terminal (`zulip-bridge`)
+
+`scripts/zulip-bridge.py` is a small daemon (Python standard library only) that keeps agents attached to Zulip with no terminal open. For each agent in its config it listens with that agent's own bot key, decides which messages are for the agent, runs the agent's command-line program once per message, and posts the answer back. Nothing runs, and nothing is spent, while no message is waiting.
+
+The bridge enforces the rules itself, so they do not depend on a model behaving:
+
+- **Who may start work.** Only a message whose numeric sender id equals `owner_user_id` starts a *working* turn. Anyone else, person or bot, gets a *read-only* turn, and only when they address the agent by callsign, @-mention or direct message.
+- **Passing on an order.** A bot listed in `delegators` (a manager agent) can wake another agent into a working turn by naming it and adding `[order #<message id>]`. The bridge fetches that message and accepts it only if the owner sent it (numeric id), in the same channel and topic, less than 12 hours ago and after the last `hive stop` (a stop cancels every earlier order for good). One order can start at most 10 working turns per agent (`max_turns_per_order`). The agent is shown the owner's order and the manager's message as two separate things, and told to do what the order covers. Without a valid order a delegator's message is an ordinary read-only turn.
+- **Joining a conversation.** A woken agent is shown the last 10 messages of the topic, marked as background that is not an instruction (`background_messages` per agent; 0 turns it off).
+- **Message text cannot pose as the bridge.** Every line of every message is shown to the agent behind a `| ` prefix, and the agent is told that the bridge's own headings never carry one. A message that types out a fake "owner's order" heading is just quoted text.
+- **Stop word.** `hive stop` from the owner pauses every agent on that bridge and kills a running turn; `hive stop <agent>` pauses one. No model is asked, and a pause survives a restart. It is read loosely on purpose: any message from the owner whose first words are `hive stop` counts (`Hive stop.`, `**hive stop**`, `@everyone hive stop please`), and an unknown word after it still stops everyone. Only the name of a *different* agent listed in `hive_names` leaves this one running. `hive resume` is read strictly: it must be the whole message (a closing full stop is allowed). Messages sent to a stopped agent are dropped, not kept.
+- **Brakes.** Turns per agent per hour, a time limit per turn, one turn at a time per agent, and at most 3 bot-started turns per topic in 10 minutes.
+- **Quiet failures.** A failed turn posts one plain line; the program's own error text goes to the bridge's log, never to Zulip.
+- **Quoting is not instructing.** Quoted lines, quote blocks, code blocks and inline code are ignored when looking for a callsign, so the owner quoting a bot does not hand that line to an agent as an order.
+- **Once, and not late.** A message is handled once however it arrives. After a restart the bridge still obeys a stop word it missed, runs what arrived in the last 15 minutes, and for anything older posts one line saying what it missed instead of acting on it.
+- **No paging.** `@all` and `@everyone` in an agent's reply are defused before posting.
+
+Addressing an agent: start a line or a sentence with its callsign and a colon or comma (`Qwen: ...`, `Thanks. Qwen, ...`), @-mention its bot, or send it a direct message. The owner is also heard in any channel listed under the agent's `channels` (`["*"]` for every channel: one front-desk agent only), and when mentioning everyone.
+
+Setup:
+
+```bash
+cp ~/.ai/skills/zulip/bridge.example.json ~/.config/zulip/bridge.json
+chmod 600 ~/.config/zulip/bridge.json     # the bridge refuses a config others can read
+# edit: owner_user_id, hive_names, each agent's zuliprc, callsigns and the two command lines
+~/.ai/skills/zulip/scripts/zulip-bridge.py --check
+~/.ai/skills/zulip/scripts/zulip-bridge.py --only <agent>     # run in the foreground first
+```
+
+Each agent has two command lines, `working` and `readonly`. The bridge writes the message to the program's standard input and takes the reply from standard output, from a file (`"output": "file"`, with `{out}` in both commands; the file is a private temporary file outside `workdir`, removed after the turn) or from one JSON object (`"output": "json"`). Make the `readonly` line one that truly cannot change anything, and give the `working` line only what you accept happening with nobody watching: the two command lines are the agent's whole permission set.
+
+Run it as a service once it behaves in the foreground: a `systemd --user` unit on Linux (with `loginctl enable-linger`), a `launchd` LaunchAgent on macOS. Send its standard error to a log file.
+
+Tests: `python3 scripts/test_zulip_bridge.py` and `python3 scripts/test_zulip_bridge_rules.py`.

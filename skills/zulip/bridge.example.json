@@ -1,0 +1,46 @@
+{
+  "_about": "Copy to ~/.config/zulip/bridge.json and chmod 600. The bridge refuses a config that others can read. Set owner_user_id (0 is refused on purpose) and check it with: zulip-bridge.py --check",
+
+  "owner_user_id": 0,
+
+  "_hive_names": "Every agent name and callsign in the hive, on ANY machine. `hive stop <name>` is left to that agent; any other word after `hive stop` stops everyone here.",
+  "hive_names": ["alpha", "beta", "manager", "qwen"],
+
+  "_delegators": "Numeric Zulip user ids of bots allowed to pass on the owner's orders (usually one manager bot). A delegator's message that names an agent and contains [order #<id>] starts a WORKING turn if message <id> is the owner's, in the same channel and topic, and under 12 hours old. Leave empty and only the owner can start work.",
+  "delegators": [],
+  "state_path": "~/.config/zulip/bridge-state.json",
+
+  "agents": {
+    "qwen": {
+      "_about": "A local model driven by a coding CLI. Sandboxed: it can write only inside workdir. A local model is slow through a coding CLI (minutes per task), so give it a long turn_timeout.",
+      "zuliprc": "~/.config/zulip/bots/<agent>.zuliprc",
+      "callsigns": ["Qwen"],
+      "channels": [],
+      "max_turns_per_hour": 60,
+      "turn_timeout": 1800,
+      "workdir": "~/agent-work/qwen",
+      "output": "file",
+      "commands": {
+        "working":  ["codex", "exec", "--oss", "--local-provider", "ollama", "-m", "<model-id>", "-s", "workspace-write", "-C", "{workdir}", "--skip-git-repo-check", "-o", "{out}", "-"],
+        "readonly": ["codex", "exec", "--oss", "--local-provider", "ollama", "-m", "<model-id>", "-s", "read-only", "-C", "{workdir}", "--skip-git-repo-check", "-o", "{out}", "-"]
+      }
+    },
+
+    "example-json-agent": {
+      "_about": "A CLI that prints one JSON object with its reply and a session id it can resume. The inner list is optional: it is added only when a session id is known.",
+      "zuliprc": "~/.config/zulip/bots/<agent>.zuliprc",
+      "callsigns": ["Example"],
+      "_channels": "Channels where every message from the owner is for this agent, named or not. [\"*\"] means every channel the bot is subscribed to: use it for one front-desk agent only.",
+      "channels": ["<channel-name>"],
+      "max_turns_per_hour": 30,
+      "turn_timeout": 600,
+      "workdir": "~/path/to/project",
+      "output": "json",
+      "json_keys": {"reply": "result", "session": "session_id"},
+      "commands": {
+        "working":  ["<cli>", "-p", "--output-format", "json", ["--resume", "{session}"], "<flags that allow the work you accept unattended>"],
+        "readonly": ["<cli>", "-p", "--output-format", "json", ["--resume", "{session}"], "<flags that forbid every change>"]
+      }
+    }
+  }
+}
