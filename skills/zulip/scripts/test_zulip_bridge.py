@@ -1258,5 +1258,85 @@ class UsageConfig(unittest.TestCase):
         self.assertTrue(any("one post per bucket" in p for p in zb.validate_config(c)))
 
 
+class DrainEdges(unittest.TestCase):
+    class Fake:
+        def __init__(self, name, busy_polls):
+            self.name, self.draining, self.polls = name, False, busy_polls
+
+        def idle(self):
+            self.polls -= 1
+            return self.polls < 0
+
+    def test_every_agent_stops_taking_messages_at_once(self):
+        agents = [self.Fake("a", 0), self.Fake("b", 100)]
+        seen = []
+        zb.drain_agents(agents, 1, clock=iter([0, 0.1, 5]).__next__, sleep=lambda s: seen.append([x.draining for x in agents]))
+        self.assertTrue(all(a.draining for a in agents))
+
+    def test_all_agents_share_one_deadline(self):
+        ticks = []
+        agents = [self.Fake("a", 10**6), self.Fake("b", 10**6)]
+        t = [0.0]
+
+        def clock():
+            return t[0]
+
+        def sleep(s):
+            t[0] += s
+            ticks.append(s)
+        busy = zb.drain_agents(agents, 120, clock=clock, sleep=sleep)
+        self.assertEqual(busy, ["a", "b"])
+        self.assertLessEqual(t[0], 120.5)               # not 2 x 120
+
+    def test_a_finished_agent_is_not_reported_busy(self):
+        self.assertEqual(zb.drain_agents([self.Fake("a", 0), self.Fake("b", 2)], 60, sleep=lambda s: None), [])
+
+    def test_a_second_sigterm_starts_no_second_drain(self):
+        agents = [self.Fake("a", 0)]
+        done = []
+        h = zb.make_drain_handler(agents, done.append, 5, sleep=lambda s: None)
+        self.assertTrue(h())
+        self.assertFalse(h())
+        self.assertFalse(h())
+        time.sleep(0.2)
+        self.assertEqual(done, [[]])
+
+    def test_the_handler_marks_agents_before_returning(self):
+        agents = [self.Fake("a", 10**6), self.Fake("b", 10**6)]
+        h = zb.make_drain_handler(agents, lambda busy: None, 0.01, sleep=lambda s: None)
+        h()
+        self.assertTrue(all(a.draining for a in agents))
+
+    def test_a_batch_in_hand_counts_as_running_from_the_moment_it_is_taken(self):
+        a = make_agent()
+        a.handle(msg(1, OWNER, "Qwen: work"))
+        got = a.take_batch()
+        self.assertEqual(a.running, 1)
+        self.assertFalse(a.idle())                       # nothing pending, but not idle
+        a.run_turn(*got)
+        self.assertTrue(a.idle())
+        self.assertEqual(a.running, 0)
+
+    def test_a_refused_yolo_turn_still_releases_the_count(self):
+        a = make_agent(commands={"working": ["true"], "readonly": ["true"], "yolo": ["true"]})
+        a.running = 1
+        a.run_turn([msg(1, OWNER, "Qwen: go")], zb.YOLO)
+        self.assertEqual(a.running, 0)
+
+    def test_the_owner_stop_word_still_works_while_draining(self):
+        a = make_agent()
+        a.draining = True
+        a.handle(msg(1, OWNER, "Qwen: new work"))
+        self.assertEqual(len(a.pending), 0)
+        a.handle(msg(2, OWNER, "hive stop"))
+        self.assertTrue(a.state.paused("qwen"))
+
+    def test_a_stop_word_from_anyone_else_is_ignored_while_draining(self):
+        a = make_agent()
+        a.draining = True
+        a.handle(msg(3, OTHER_BOT, "hive stop"))
+        self.assertFalse(a.state.paused("qwen"))
+
+
 if __name__ == "__main__":
     unittest.main()

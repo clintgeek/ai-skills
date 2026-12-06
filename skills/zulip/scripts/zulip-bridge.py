@@ -828,7 +828,7 @@ class Agent:
         self.child_lock = threading.Lock()
         self.stopping = False
         self.draining = False          # SIGTERM: take nothing new, finish what is running
-        self.running = 0               # turns in flight (a lock-free counter is fine: one worker)
+        self.running = 0               # batches taken and not yet finished; changed only under self.wake
         self.family = conf.get("family")
         self.yolo_timeout = int(conf.get("yolo_timeout", YOLO_TIMEOUT))
         self.max_yolo = int(conf.get("max_yolo_turns_per_hour", YOLO_PER_HOUR))
@@ -933,7 +933,11 @@ class Agent:
         for the caller to report, and nothing is run.
         """
         if self.draining:
-            return None        # not marked seen: after the restart it is caught up like any missed message
+            # Take nothing new (not marked seen: after the restart it is caught up like
+            # any missed message) -- except the owner's stop word, which must still work.
+            v = classify(msg, self.info, self.owner)
+            if not (v and v["action"] == "hive"):
+                return None
         mid = msg.get("id")
         if mid is not None:
             if mid in self.handled:
@@ -1019,19 +1023,22 @@ class Agent:
                 else:
                     rest.append((m, md, od))
             self.pending = rest
+            self.running += 1     # in the same lock hold as the pop: drain() can never see "nothing queued, nothing running" mid-handoff
             return batch, mode, order
 
     def run_turn(self, batch, mode, order=None):
-        if mode == YOLO:
-            # Not wired yet, on purpose: the approval rules and the yolo prompt
-            # come next, and until they exist no path may reach this command.
-            log(self.name, "yolo turn requested but the two-key rules are not wired in; refused")
-            return False
-        self.running += 1
+        """Every batch from take_batch() is passed here exactly once; this is
+        what counts the turn as finished."""
         try:
+            if mode == YOLO:
+                # Not wired yet, on purpose: the approval rules and the yolo prompt
+                # come next, and until they exist no path may reach this command.
+                log(self.name, "yolo turn requested but the two-key rules are not wired in; refused")
+                return False
             return self._run_turn(batch, mode, order)
         finally:
-            self.running -= 1
+            with self.wake:
+                self.running = max(0, self.running - 1)
 
     def _run_turn(self, batch, mode, order=None):
         now = self.clock()
@@ -1172,18 +1179,13 @@ class Agent:
                 env[k] = v
         return env
 
+    def idle(self):
+        with self.wake:
+            return not self.pending and self.running == 0
+
     def drain(self, seconds=DRAIN_SECONDS):
-        """SIGTERM: stop taking messages, let queued and running turns finish
-        for up to `seconds`, then return whether everything finished."""
-        self.draining = True
-        end = time.time() + seconds
-        while time.time() < end:
-            with self.wake:
-                idle = not self.pending and self.running == 0
-            if idle:
-                return True
-            time.sleep(0.5)
-        return False
+        """Drain this one agent; True if everything finished in time."""
+        return not drain_agents([self], seconds)
 
     def kill_child(self):
         with self.child_lock:
@@ -1275,6 +1277,41 @@ class Agent:
                 backoff = min(backoff * 2, 60)
 
 
+def drain_agents(agents, seconds=DRAIN_SECONDS, clock=time.time, sleep=time.sleep):
+    """SIGTERM: every agent stops taking messages AT ONCE, then all of them get
+    the same deadline to finish what is queued or running. Returns the names
+    of agents still busy at the deadline (empty = all finished)."""
+    for a in agents:
+        a.draining = True
+    end = clock() + seconds
+    while True:
+        busy = [a.name for a in agents if not a.idle()]
+        if not busy or clock() >= end:
+            return busy
+        sleep(0.25)
+
+
+def make_drain_handler(agents, finish, seconds=DRAIN_SECONDS, **kw):
+    """The SIGTERM handler. Marks every agent as draining immediately (before
+    the signal handler returns), starts ONE drain however many SIGTERMs arrive,
+    and calls finish(names still busy) when it ends."""
+    guard = threading.Lock()
+    started = []
+
+    def handler(*_):
+        for a in agents:
+            a.draining = True
+        with guard:
+            if started:
+                return False
+            started.append(True)
+        log(f"SIGTERM: taking no new messages; letting running turns finish (up to {seconds}s)")
+        threading.Thread(target=lambda: finish(drain_agents(agents, seconds, **kw)), daemon=True).start()
+        return True
+
+    return handler
+
+
 def load_config(path):
     path = os.path.expanduser(path)
     with open(path) as f:
@@ -1319,20 +1356,14 @@ def main():
             a.kill_child()
         os._exit(0)
 
-    def drain_then_stop(*_):
-        # systemd's TimeoutStopSec must exceed DRAIN_SECONDS (it defaults to 90s:
-        # set TimeoutStopSec=150 in the unit) or it will kill us mid-drain.
-        log(f"SIGTERM: taking no new messages; letting running turns finish (up to {DRAIN_SECONDS}s)")
-        threading.Thread(target=finish_drain, daemon=True).start()
-
-    def finish_drain():
-        results = [(a.name, a.drain()) for a in agents]
-        for n, ok in results:
-            if not ok:
-                log(n, "turn still running at the end of the drain; cut off")
+    def finish_drain(busy):
+        for n in busy:
+            log(n, "turn still running at the end of the drain; cut off")
         shutdown()
 
-    signal.signal(signal.SIGTERM, drain_then_stop)
+    # systemd's TimeoutStopSec must exceed DRAIN_SECONDS (it defaults to 90s:
+    # set TimeoutStopSec=150 in the unit) or it will kill us mid-drain.
+    signal.signal(signal.SIGTERM, make_drain_handler(agents, finish_drain))
     signal.signal(signal.SIGINT, shutdown)
 
     for a in agents:
