@@ -557,6 +557,63 @@ def find_wait(reply, mode):
 
 
 _CLAUDE_USAGE = re.compile(r"^(Current [^:\n]+?):\s*(\d+)% used(?:\s*·\s*resets\s+(.+?))?\s*$", re.MULTILINE)
+_CLAUDE_RESET = re.compile(r"(?:([A-Za-z]{3})[a-z]*\.? (\d{1,2}),\s*)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)", re.IGNORECASE)
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun",
+                                       "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+PACE_MIN_ELAPSED = 0.05        # under 5% of a window gone, a pace is noise: none is shown
+HOUR, DAY = 3600, 86400
+
+
+def claude_reset_epoch(text, now):
+    """The reset Claude's /usage prints ("Dec 13, 2pm (America/Chicago)" or
+    "9:40pm (America/Chicago)") as epoch seconds: the first such moment after
+    `now` (a day back allowed, for a reading taken just before the reset).
+    None if it cannot be read."""
+    m = _CLAUDE_RESET.fullmatch((text or "").strip())
+    if not m:
+        return None
+    mon, day, hour, minute, ampm, zone = m.groups()
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(zone.strip())
+        hour = int(hour) % 12 + (12 if ampm.lower() == "pm" else 0)
+        base = datetime.datetime.fromtimestamp(now, tz)
+        if mon:
+            month = _MONTHS.get(mon.lower())
+            if month is None:
+                return None
+            for year in (base.year, base.year + 1):
+                at = datetime.datetime(year, month, int(day), hour, int(minute or 0), tzinfo=tz)
+                if at.timestamp() > now - DAY:
+                    return at.timestamp()
+            return None
+        at = base.replace(hour=hour, minute=int(minute or 0), second=0, microsecond=0)
+        if at.timestamp() < now - HOUR:
+            at += datetime.timedelta(days=1)
+        return at.timestamp()
+    except (ValueError, OverflowError, OSError, KeyError, ImportError):
+        return None
+
+
+def claude_window(name):
+    """How long a Claude quota lasts, from its /usage label; None if unknown."""
+    low = name.lower()
+    return 5 * HOUR if "session" in low else 7 * DAY if "week" in low else None
+
+
+def quota_pace(pct, window, reset_at, now):
+    """How fast a quota is being spent: the share used over the share of its
+    window gone. 1.0 lasts exactly to the reset; 2.0 runs out halfway. None
+    when it cannot be worked out or too little of the window has gone."""
+    if not window or not reset_at or isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        return None
+    left = reset_at - now
+    if left <= 0 or left > window:
+        return None
+    gone = 1 - left / window
+    if gone < PACE_MIN_ELAPSED:
+        return None
+    return (pct / 100) / gone
 
 
 def format_usage(parse, stdout, bucket, now, note=""):
@@ -567,7 +624,9 @@ def format_usage(parse, stdout, bucket, now, note=""):
     try:
         if parse == "claude":
             text = json.loads(stdout).get("result") or ""
-            rows = [(m.group(1), int(m.group(2)), (m.group(3) or "").strip()) for m in _CLAUDE_USAGE.finditer(text)]
+            for m in _CLAUDE_USAGE.finditer(text):
+                name, reset = m.group(1), (m.group(3) or "").strip()
+                rows.append((name, int(m.group(2)), reset, claude_window(name), claude_reset_epoch(reset, now)))
         elif parse == "agy":
             data = json.loads(stdout)
             for g in (((data.get("command") or {}).get("data") or {}).get("groups")) or []:
@@ -576,7 +635,13 @@ def format_usage(parse, stdout, bucket, now, note=""):
                     if isinstance(frac, bool) or not isinstance(frac, (int, float)) or reset.startswith("1970"):
                         continue        # a bucket that has never been touched has no reset time
                     window = {"weekly": "week", "5h": "five hours"}.get(b.get("window"), b.get("window") or b.get("name"))
-                    rows.append((f"{g.get('name')} · {window}", round((1 - frac) * 100), reset.replace("T", " ").replace("Z", " UTC")))
+                    seconds = {"weekly": 7 * DAY, "5h": 5 * HOUR}.get(b.get("window"))
+                    try:
+                        at = datetime.datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        at = None
+                    rows.append((f"{g.get('name')} · {window}", round((1 - frac) * 100),
+                                 reset.replace("T", " ").replace("Z", " UTC"), seconds, at))
         elif parse == "codex":          # the output of scripts/codex-usage.py
             data = json.loads(stdout)
             for lim in data.get("limits") or []:
@@ -589,10 +654,12 @@ def format_usage(parse, stdout, bucket, now, note=""):
                     window = {300: "five hours", 1440: "day", 10080: "week", 43200: "30 days"}.get(
                         int(mins), f"{mins / 1440:g} days" if mins >= 1440 else f"{mins / 60:g} hours")
                 name = lim.get("limit") or "codex"
-                reset = ""
+                reset, reset_at = "", None
                 if not isinstance(at, bool) and isinstance(at, (int, float)) and at > 0:
                     reset = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(at))
-                rows.append((window if name == "codex" else f"{name} · {window}", round(pct), reset))
+                    reset_at = at
+                seconds = mins * 60 if window != "limit" else None
+                rows.append((window if name == "codex" else f"{name} · {window}", round(pct), reset, seconds, reset_at))
             if rows and isinstance(data.get("plan"), str) and data["plan"]:
                 note = f"plan: {data['plan']}" + (f" · {note}" if note else "")
     except (ValueError, AttributeError, TypeError, OverflowError, OSError):
@@ -601,7 +668,10 @@ def format_usage(parse, stdout, bucket, now, note=""):
         return None
     stamp = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(now))
     lines = [f"**{bucket}** — as of {stamp}"]
-    lines += [f"- {name}: **{pct}% used**" + (f" · resets {reset}" if reset else "") for name, pct, reset in rows]
+    for name, pct, reset, window, reset_at in rows:
+        pace = quota_pace(pct, window, reset_at, now)
+        lines.append(f"- {name}: **{pct}% used**" + (f" · resets {reset}" if reset else "")
+                     + (f" · pace **{pace:.1f}×**" if pace is not None else ""))
     if note:
         lines.append(f"*{note}*")
     return "\n".join(lines)

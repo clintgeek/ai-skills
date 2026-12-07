@@ -1034,7 +1034,9 @@ class TwoKeyConfig(unittest.TestCase):
             self.assertTrue(zb.validate_config(c), bad)
 
 
+import datetime as _dt
 import json as _json
+from zoneinfo import ZoneInfo
 
 CLAUDE_OUT = _json.dumps({"result": (
     "You are currently using your subscription to power your Claude Code usage\n\n"
@@ -1102,6 +1104,49 @@ class UsageFormat(unittest.TestCase):
         t = zb.format_usage("agy", _json.dumps(bad), "G", self.NOW)
         self.assertNotIn("week", t)
         self.assertIn("five hours", t)
+
+
+class UsagePace(unittest.TestCase):
+    """Pace = share used / share of the window gone, shown next to each quota."""
+    # 2026-12-07 17:06 CST, the reading Chef asked about (#933)
+    NOW = _dt.datetime(2026, 12, 7, 17, 6, tzinfo=ZoneInfo("America/Chicago")).timestamp()
+
+    def test_claude_week_and_session_get_a_pace(self):
+        out = _json.dumps({"result": (
+            "Current session: 4% used · resets Dec 7, 9:40pm (America/Chicago)\n"
+            "Current week (all models): 21% used · resets Dec 13, 2pm (America/Chicago)\n"
+            "Current week (Fable): 39% used · resets Dec 13, 2pm (America/Chicago)\n")})
+        t = zb.format_usage("claude", out, "Claude", self.NOW)
+        # week began Dec 6 2pm: 27.1 h of 168 h gone = 16.1%
+        self.assertIn("- Current week (Fable): **39% used** · resets Dec 13, 2pm (America/Chicago) · pace **2.4×**", t)
+        self.assertIn("- Current week (all models): **21% used** · resets Dec 13, 2pm (America/Chicago) · pace **1.3×**", t)
+        # session: 4h34 left of 5h, 8.7% gone -> 0.46
+        self.assertIn("- Current session: **4% used** · resets Dec 7, 9:40pm (America/Chicago) · pace **0.5×**", t)
+
+    def test_agy_week_gets_a_pace(self):
+        out = _json.dumps({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+            _bucket("w", "weekly", 0.59, "2026-12-13T07:43:13Z")]}]}}})
+        t = zb.format_usage("agy", out, "G", self.NOW)
+        self.assertIn("- Gemini Models · week: **41% used** · resets 2026-12-13 07:43:13 UTC · pace **1.7×**", t)
+
+    def test_codex_month_gets_a_pace_once_enough_has_gone(self):
+        reset = self.NOW + 20 * 86400                      # 10 of 30 days gone
+        out = _json.dumps({"limits": [{"limit": "codex", "used_percent": 50, "window_minutes": 43200, "resets_at": reset}]})
+        self.assertIn("· pace **1.5×**", zb.format_usage("codex", out, "C", self.NOW))
+
+    def test_no_pace_when_too_little_has_gone_or_reset_is_unreadable(self):
+        early = _json.dumps({"limits": [{"limit": "codex", "used_percent": 2, "window_minutes": 43200,
+                                         "resets_at": self.NOW + 29.7 * 86400}]})
+        self.assertNotIn("pace", zb.format_usage("codex", early, "C", self.NOW))
+        odd = _json.dumps({"result": "Current week (Fable): 39% used · resets sometime soon\n"})
+        t = zb.format_usage("claude", odd, "C", self.NOW)
+        self.assertIn("**39% used**", t)
+        self.assertNotIn("pace", t)
+
+    def test_claude_reset_rolls_into_next_year(self):
+        now = _dt.datetime(2026, 12, 30, 12, 0, tzinfo=ZoneInfo("America/Chicago")).timestamp()
+        at = zb.claude_reset_epoch("Jan 3, 2pm (America/Chicago)", now)
+        self.assertEqual(_dt.datetime.fromtimestamp(at, ZoneInfo("America/Chicago")).year, 2027)
 
 
 class UsageZulip(FakeZulip):
