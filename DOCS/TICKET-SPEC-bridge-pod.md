@@ -112,7 +112,7 @@ outline in chat ("the bridge pushes, the bridge records"), not this text.
 
 ## 3. Acceptance
 
-Automated, in `skills/zulip/scripts/test_zulip_bridge_pod.py` (54 tests). The two
+Automated, in `skills/zulip/scripts/test_zulip_bridge_pod.py` (58 tests). The two
 existing test files pass unchanged. Thirteen rules were broken one at a time;
 twelve turned the suite red and the thirteenth was redundant code, removed.
 
@@ -123,6 +123,17 @@ config may be checked before the tool is installed; a missing tool is logged
 and costs nothing), and a finding about a reply made only of update lines,
 which the existing "finished without a reply" line already covers (now tested).
 `pod_markers: always` was removed on review: a read-only turn must not write.
+
+Second round, same reviewer, on the fixes: nine findings closed, three partly,
+four new small ones, verdict "SHIP" with the feature off. Fixed after it, tests
+first (class `FromSecondReview`): a stop followed by a resume while a tool call
+runs still cancels the turn; stop and resume events carry the time they
+happened and a failure to write them is logged; counts are kept when a stop
+lands during apply; the bridge's own fallback removes only lines with a single
+bracket pair, so a last line such as `[note: x][1]` is left alone. Left as is:
+the fallback follows the tool's grammar (a line with no space after the colon
+is not an update line), and the tool calls themselves are not killed by a stop
+(each is bounded by the timeout and their result is discarded).
 
 By hand, before it runs for real: one working turn and one read-only turn
 against a copy of the real store (done 2026-12-07: the reply lost its update

@@ -318,7 +318,7 @@ BRIEF_PROMPT = (
 )
 BRIEF_UNCHANGED = "(unchanged since it was last shown to you in this conversation)"
 OTHER_LINE_ENDS = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
-UPDATE_LINE = re.compile(r"^\s*\[(?:desk|note): .*\]\s*$")
+UPDATE_LINE = re.compile(r"^\s*\[(?:desk|note): [^\]]*\]\s*$")   # one bracket pair: "[note: x][1]" is prose
 WAIT_LINE = re.compile(r"^\s*\[waiting-on-owner: .*\]\s*$")
 
 
@@ -1474,6 +1474,7 @@ class Agent:
         self.turn_times = recent(self.turn_times, now, HOUR)
         last = batch[-1]
         att = {"last": last, "mode": mode, "order": order, "began": now}
+        stop_mark = self.state.stopped_at(self.name)   # changes if the stop word lands during this turn
         if len(self.turn_times) >= self.max_turns:
             if now - self.limit_told_at > HOUR:
                 self.limit_told_at = now
@@ -1496,9 +1497,10 @@ class Agent:
         # in working turns, so a turn that was told to change nothing changes nothing.
         take_updates = self.pod is not None and self.pod_markers == "working" and mode == WORKING
         briefing, shown = self._briefing(key, mode, take_updates)
-        if self.state.paused(self.name):
+        if self.state.paused(self.name) or self.state.stopped_at(self.name) != stop_mark:
             # The stop word landed while the briefing was being fetched: there was no
-            # program to kill then, and none may start now.
+            # program to kill then, and none may start now -- not even if a resume followed,
+            # because what was asked before a stop is dropped, not kept.
             self._attend_turn(att, "stopped")
             return False
         prompt = build_prompt(self.display, mode, batch, self.owner, background=background, order=order,
@@ -1547,8 +1549,8 @@ class Agent:
                 reply = strip_update_lines(reply)   # the tool failed: they still must not be posted
             else:
                 reply, applied, refused = taken
-            if self.state.paused(self.name):
-                self._attend_turn(att, "stopped")
+            if self.state.paused(self.name) or self.state.stopped_at(self.name) != stop_mark:
+                self._attend_turn(att, "stopped", applied, refused)
                 return False   # stopped while the tool ran: say nothing more
         elif self.pod is not None:
             # Nothing is applied in this turn (read-only, or switched off), but a resumed
@@ -1636,9 +1638,18 @@ class Agent:
 
     def _attend_event(self, event):
         """Off the listener's thread: the stop word must never wait for a tool."""
-        if self.pod is not None:
-            threading.Thread(target=self.pod.attend, args=({"event": event, "agent": self.pod_member},),
-                             daemon=True).start()
+        if self.pod is None:
+            return
+        # The time is taken here, so two events sent close together keep their order
+        # however their threads finish.
+        row = {"event": event, "agent": self.pod_member, "ts": Pod.stamp(self.clock())}
+
+        def send():
+            try:
+                self.pod.attend(row)
+            except Exception as e:
+                log(self.name, "attendance not written:", type(e).__name__)
+        threading.Thread(target=send, daemon=True).start()
 
     def status(self):
         """What the status endpoint says about this agent. Names, counts, places

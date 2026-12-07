@@ -314,8 +314,11 @@ class Attendance(unittest.TestCase):
     def test_stop_and_resume_are_recorded(self):
         a = pod_agent(runner=replying("ok"))
         a.handle(msg(1, OWNER, "hive stop"))
+        a.test_clock.t += 2
         a.handle(msg(2, OWNER, "hive resume"))
-        self.assertEqual([(r["event"], r["agent"]) for r in a.pod.rows], [("paused", "qwen"), ("resumed", "qwen")])
+        time.sleep(0.2)     # they are sent off the listening thread
+        rows = sorted(a.pod.rows, key=lambda r: r["ts"])
+        self.assertEqual([(r["event"], r["agent"]) for r in rows], [("paused", "qwen"), ("resumed", "qwen")])
 
     def test_a_reply_zulip_did_not_take_is_not_recorded_as_posted(self):
         a = pod_agent(runner=replying("ok"))
@@ -527,6 +530,64 @@ class FromReview(unittest.TestCase):
         gate.set()
         time.sleep(0.2)
         self.assertEqual([r["event"] for r in rows], ["paused"])
+
+
+class FromSecondReview(unittest.TestCase):
+    def test_stop_then_resume_during_the_briefing_still_cancels_the_turn(self):
+        ran = []
+        a = pod_agent(runner=lambda mode, prompt, key: (ran.append(1) or True, "ok", None))
+        plain = a.pod.brief
+
+        def brief(member, markers=False):
+            a.handle(msg(50, OWNER, "hive stop"))
+            a.handle(msg(51, OWNER, "hive resume"))
+            return plain(member, markers)
+        a.pod.brief = brief
+        a.handle(msg(1, OWNER, "Qwen: hello"))
+        drain(a)
+        self.assertEqual(ran, [])
+        self.assertFalse(a.state.paused("qwen"))
+        self.assertNotIn((1, "ok"), a.zulip.posts)
+
+    def test_stopped_during_apply_still_records_what_was_applied(self):
+        a = pod_agent(runner=replying("ok\n[desk: a doing b]"))
+        plain = a.pod.apply
+
+        def apply(member, reply):
+            a.state.set_paused("qwen", True)
+            return plain(member, reply)
+        a.pod.apply = apply
+        a.handle(msg(1, OWNER, "Qwen: hello"))
+        drain(a)
+        self.assertEqual((a.pod.rows[-1]["outcome"], a.pod.rows[-1]["markers_applied"]), ("stopped", 1))
+
+    def test_stop_and_resume_carry_the_time_they_happened(self):
+        a = pod_agent(runner=replying("ok"))
+        rows = []
+        a.pod.attend = rows.append
+        a.handle(msg(1, OWNER, "hive stop"))
+        a.test_clock.t += 5
+        a.handle(msg(2, OWNER, "hive resume"))
+        time.sleep(0.2)
+        by_event = {r["event"]: r["ts"] for r in rows}
+        self.assertEqual(set(by_event), {"paused", "resumed"})
+        self.assertLess(by_event["paused"], by_event["resumed"])
+
+    def test_a_broken_event_writer_is_logged_not_raised(self):
+        a = pod_agent(runner=replying("ok"))
+        a.pod.attend = lambda row: 1 / 0
+        logged = []
+        old, zb.log = zb.log, lambda *parts: logged.append(parts)
+        try:
+            a.handle(msg(1, OWNER, "hive stop"))
+            time.sleep(0.2)
+        finally:
+            zb.log = old
+        self.assertTrue(any("attendance" in " ".join(map(str, p)) for p in logged), logged)
+
+    def test_fallback_strip_does_not_eat_a_real_last_line(self):
+        for line in ("[note: see the PR][1]", "[note: x] and see [y]", "[desk: a] or [desk: b]"):
+            self.assertEqual(zb.strip_update_lines("text\n" + line), "text\n" + line, line)
 
 
 class Config(unittest.TestCase):
