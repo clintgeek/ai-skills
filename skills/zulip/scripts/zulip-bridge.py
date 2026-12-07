@@ -28,6 +28,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,7 @@ USAGE_PARSERS = ("claude", "agy")
 WAIT_QUESTION_MAX = 140        # characters of an agent's question kept for the status endpoint
 STATUS_CLIENT_TIMEOUT = 5      # seconds a status client may take to send its request
 STATUS_TOKEN_MIN = 16          # characters; a shorter token is refused
+STATUS_VERSION = 1             # raised when the shape of the status answer changes
 
 
 def log(*parts):
@@ -443,6 +445,31 @@ def _last_line(text):
     return None, ""
 
 
+_FENCE_OPEN = re.compile(r"[ \t]*(`{3,}|~{3,})")
+
+
+def _is_own_line(text, index):
+    """Is line `index` of `text` the author's own words: not a quoted line,
+    and not a fence line or a line inside a code block (closed or left open)?
+    Line positions are kept, unlike own_words(), so the answer is about THAT
+    line and never about an earlier one."""
+    fence = None                      # the opening run of ` or ~ while inside a block
+    for i, line in enumerate((text or "").split("\n")):
+        inside = fence is not None
+        m = _FENCE_OPEN.match(line)
+        is_fence = False
+        if inside:
+            bare = line.strip()
+            if bare and bare[0] == fence[0] and len(bare) - len(bare.lstrip(fence[0])) >= len(fence) \
+                    and not bare.strip("`~"):
+                fence, is_fence = None, True
+        elif m:
+            fence, is_fence = m.group(1), True
+        if i == index:
+            return not (inside or is_fence or line.lstrip().startswith(">"))
+    return False
+
+
 def find_wait(reply, mode):
     """Does this reply leave the agent waiting on the owner?
 
@@ -461,17 +488,17 @@ def find_wait(reply, mode):
     i, last = _last_line(reply)
     if i is None:
         return reply, None
-    _, own_last = _last_line(own_words(reply))     # "" if the last line was a quote or inside a code block
+    own = _is_own_line(reply, i)       # False if the last line is a quote or sits in a code block
     # Bold or italics round the marker are forgiven; backticks are not (that is quoting it).
     m = _WAIT_LINE.fullmatch(last.strip("*_ \t"))
-    if m and _WAIT_LINE.fullmatch(own_last.strip("*_ \t")):
+    if m and own:
         question = one_line(m.group(1) or "")
         body = "\n".join(reply.split("\n")[:i]).rstrip()
         text = body or question
         return text, ({"kind": "declared", "question": question} if mode == WORKING else None)
     if mode == WORKING and not m:
         bare = last.rstrip("*_~ \t")
-        if bare.endswith("?") and own_last.rstrip("*_~ \t").endswith("?"):
+        if bare.endswith("?") and own:
             return reply, {"kind": "question", "question": one_line(last)}
     return reply, None
 
@@ -600,6 +627,14 @@ def validate_config(cfg):
     return problems
 
 
+def bind_family(bind):
+    """The socket family for a bind address: IPv6 for an IPv6 literal, else IPv4."""
+    try:
+        return socket.AF_INET6 if ipaddress.ip_address(str(bind).strip()).version == 6 else socket.AF_INET
+    except ValueError:
+        return socket.AF_INET
+
+
 def is_loopback(bind):
     if not isinstance(bind, str):
         return False
@@ -616,10 +651,10 @@ def read_status_token(path):
     The file must be private to its owner, like every other secret here."""
     full = os.path.expanduser(str(path))
     try:
-        mode = os.stat(full).st_mode & 0o777
         with open(full) as f:
+            mode = os.fstat(f.fileno()).st_mode & 0o777
             token = f.read().strip()
-    except OSError:
+    except (OSError, ValueError):       # ValueError: not text
         return None, "status.token_file cannot be read"
     if mode & 0o077:
         return None, f"status.token_file is readable by others (mode {mode:o}); chmod 600 it"
@@ -1301,7 +1336,10 @@ class Agent:
             reply, wait = find_wait(reply, mode)
         if not reply:
             reply = f"{self.display}: (the turn finished without a reply)"
-        posted = self._post(last, clip(quiet(reply)))
+        text = clip(quiet(reply))
+        if wait and wait["kind"] == "question" and text != quiet(reply):
+            wait = None     # the reply was cut for length, so the question is not in what the owner can read
+        posted = self._post(last, text)
         if wait and isinstance(posted, int) and not isinstance(posted, bool):
             # Only once Zulip holds the message: a wait the owner cannot see is not a wait.
             self.state.set_wait(self.name, key, {
@@ -1580,7 +1618,7 @@ def make_drain_handler(agents, finish, seconds=DRAIN_SECONDS, **kw):
 # --------------------------------------------------------------------------
 
 def build_status(agents, now):
-    return {"generated_at": now, "agents": [a.status() for a in agents]}
+    return {"version": STATUS_VERSION, "generated_at": now, "agents": [a.status() for a in agents]}
 
 
 def make_status_server(bind, port, agents, token=None, clock=time.time):
@@ -1633,10 +1671,15 @@ def make_status_server(bind, port, agents, token=None, clock=time.time):
             except Exception as e:
                 log("status endpoint:", repr(e))
 
-        do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _refuse
+        def __getattr__(self, name):
+            # Any verb but GET (POST, HEAD, TRACE, a made-up one): token first, then 405.
+            if name.startswith("do_"):
+                return self._refuse
+            raise AttributeError(name)
 
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
+        address_family = bind_family(bind)
 
         def handle_error(self, request, client_address):
             log("status endpoint: a request failed:", repr(sys.exc_info()[1]))

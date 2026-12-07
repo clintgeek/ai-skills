@@ -1588,6 +1588,39 @@ class DeclaringAWait(unittest.TestCase):
             self.assertEqual(a.zulip.posts, [(1, text)], text)
             self.assertEqual(waits(a), [], text)
 
+    def test_a_quoted_or_fenced_last_line_never_borrows_an_earlier_line(self):
+        # The last line is judged itself. An earlier question or marker must not
+        # stand in for a last line that is a quote or sits in a code block.
+        quoted_q = "Does that explain why they asked?\n> Should we drop prod?"
+        fenced_q = "Is this what you meant?\n```\nwhy?"
+        closed_q = "Is this what you meant?\n```\nwhy?\n```"
+        tilde_q = "Really?\n~~~~\n```\nwhy?"
+        marker = "[waiting-on-owner: real one mid-reply]\nExample:\n```\n[waiting-on-owner: example]"
+        quoted_m = "[waiting-on-owner: earlier]\n> [waiting-on-owner: quoted]"
+        fenced_m = "[waiting-on-owner: earlier]\n```\n[waiting-on-owner: fenced]"
+        for text in (quoted_q, fenced_q, closed_q, tilde_q, marker, quoted_m, fenced_m):
+            a = wait_agent([text])
+            a.handle(msg(1, OWNER, "Qwen: go"))
+            drain(a)
+            self.assertEqual(waits(a), [], text)
+            self.assertEqual(a.zulip.posts, [(1, text)], text)
+
+    def test_a_question_after_a_closed_code_block_still_counts(self):
+        a = wait_agent(["Here it is:\n```\nx = 1\n```\nShip it?"])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual([w["question"] for w in waits(a)], ["Ship it?"])
+
+    def test_a_question_cut_off_by_the_length_limit_is_not_a_wait(self):
+        long = "x" * (zb.MAX_POST_CHARS + 500)
+        a = wait_agent([long + "\nShip it?", long + "\n[waiting-on-owner: Ship it?]"])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(waits(a), [])                      # the post no longer ends in the question
+        a.handle(msg(2, OWNER, "Qwen: again"))
+        drain(a)
+        self.assertEqual([w["kind"] for w in waits(a)], ["declared"])   # said outright: kept, question and all
+
     def test_a_bold_marker_still_counts(self):
         a = wait_agent(["Ready.\n**[waiting-on-owner: Ship it?]**"])
         a.handle(msg(1, OWNER, "Qwen: go"))
@@ -1788,7 +1821,8 @@ class StatusEndpoint(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "application/json")
         self.assertNotIn("Python", headers.get("Server", ""))
         data = json.loads(body)
-        self.assertEqual(set(data), {"generated_at", "agents"})
+        self.assertEqual(set(data), {"version", "generated_at", "agents"})
+        self.assertEqual(data["version"], 1)
         (agent,) = data["agents"]
         self.assertEqual(agent, {
             "name": "qwen", "display": "Qwen", "paused": False, "running": 0, "queued": 0,
@@ -1811,7 +1845,7 @@ class StatusEndpoint(unittest.TestCase):
         self.assertEqual(fetch(self.port, path="/status/../state")[0], 404)
         self.assertEqual(fetch(self.port, path="/status?x=1")[0], 200)
         before = read(self.a.state.path)
-        for method in ("POST", "PUT", "PATCH", "DELETE"):
+        for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "FOO"):
             self.assertEqual(fetch(self.port, method)[0], 405, method)
         self.assertEqual(read(self.a.state.path), before)
 
@@ -1842,7 +1876,26 @@ class StatusEndpoint(unittest.TestCase):
         self.assertEqual(fetch(port, headers={"Authorization": token})[0], 401)
         self.assertEqual(fetch(port, path="/nope")[0], 401)       # no hints about paths without it
         self.assertEqual(fetch(port, "POST")[0], 401)
+        self.assertEqual(fetch(port, "TRACE")[0], 401)
         self.assertEqual(fetch(port, headers={"Authorization": "Bearer " + token})[0], 200)
+
+    def test_an_ipv6_address_that_passes_the_check_can_be_served(self):
+        if not socket.has_ipv6:
+            self.skipTest("no IPv6 on this machine")
+        self.assertEqual(zb.validate_status({"status": {"bind": "::1", "port": 8787}}), [])
+        try:
+            server = zb.make_status_server("::1", 0, [self.a])
+        except OSError as e:
+            if getattr(e, "errno", None) in (97, 99):        # the family or the address is not available here
+                self.skipTest("no IPv6 loopback on this machine")
+            raise
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        c = http.client.HTTPConnection("::1", server.server_address[1], timeout=5)
+        self.addCleanup(c.close)
+        c.request("GET", "/status")
+        self.assertEqual(c.getresponse().status, 200)
 
     def test_a_port_in_use_leaves_the_bridge_running(self):
         logged = []
@@ -1897,6 +1950,13 @@ class StatusConfig(unittest.TestCase):
     def test_a_token_file_others_can_read_is_refused(self):
         for mode in (0o644, 0o640, 0o604):
             self.assertTrue(zb.validate_config(self.cfg(bind="0.0.0.0", port=8787, token_file=self.token_file(mode=mode))), oct(mode))
+
+    def test_a_token_file_that_is_not_text_is_a_config_problem_not_a_crash(self):
+        path = os.path.join(tempfile.mkdtemp(), "token")
+        with open(path, "wb") as f:
+            f.write(b"\xff\xfe" * 20)
+        os.chmod(path, 0o600)
+        self.assertTrue(zb.validate_config(self.cfg(bind="127.0.0.1", port=8787, token_file=path)))
 
     def test_a_missing_empty_or_short_token_is_refused(self):
         self.assertTrue(zb.validate_config(self.cfg(bind="127.0.0.1", port=8787, token_file="/nonexistent/token")))

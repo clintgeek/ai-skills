@@ -105,7 +105,8 @@ desk-display service's code are out of scope (section 5).
 - D1. Off unless the config has a top-level `status` block (`bind`, `port`,
   and `token_file` when required). With no block the bridge behaves exactly as
   it does today: no listener, no marker text in prompts, no waits recorded.
-- D2. `GET /status` returns one JSON object: a generation time, and for each
+- D2. `GET /status` returns one JSON object: a shape version (1; *added on the
+  reader's request*), a generation time, and for each
   agent on this bridge its display name, whether it is paused, turns running,
   turns queued, and its waits (B2). Every other path or method gets 404 or 405.
   The endpoint is read-only; nothing it receives changes any state.
@@ -140,6 +141,21 @@ desk-display service's code are out of scope (section 5).
   `_status` note, and `skills/zulip/status.example.json` shows the answer's
   shape for whoever builds a reader; a test keeps it in step with the code. No real host, port or token appears in the repo; deployment
   values belong in each machine's private config.
+
+#### G. Changes after review (2026-12-07)
+
+A cross-model scan of the first build found two defects, both fixed with tests:
+
+- G1. A last line that was a quote, or sat in a code block, could borrow an
+  earlier line's question or marker and be recorded as a wait. The last line
+  is now judged itself.
+- G2. An IPv6 bind passed the config check and then could not be served.
+
+Also from that scan: every verb but GET is refused the same way (token first,
+then 405); a closing question that the length limit cut out of the posted
+reply is not recorded; a token file that is not text is a config problem
+rather than a crash. Known and left: connections to the endpoint are not
+capped, so it belongs on loopback or a trusted network only.
 
 ## 3. Acceptance tests
 
