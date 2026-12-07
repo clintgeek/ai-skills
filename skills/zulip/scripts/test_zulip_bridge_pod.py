@@ -140,6 +140,9 @@ class BriefingInThePrompt(unittest.TestCase):
         self.assertEqual(a.zulip.posts[-1], (1, "ok\n[desk: a doing b]"))
 
 
+RESUMING = {"working": ["prog", "--resume", "{session}"], "readonly": ["prog", "--resume", "{session}"]}
+
+
 class UnchangedBriefing(unittest.TestCase):
     def turns(self, a, n, start=1):
         for i in range(start, start + n):
@@ -148,7 +151,7 @@ class UnchangedBriefing(unittest.TestCase):
 
     def test_same_session_same_briefing_is_one_line(self):
         seen = []
-        a = pod_agent(runner=replying("ok", session="s1", seen=seen))
+        a = pod_agent(commands=RESUMING, runner=replying("ok", session="s1", seen=seen))
         self.turns(a, 2)
         self.assertIn(zb.BRIEF_PREFIX + "== Team ==", seen[0][1])
         self.assertNotIn(zb.BRIEF_PREFIX + "== Team ==", seen[1][1])
@@ -156,7 +159,7 @@ class UnchangedBriefing(unittest.TestCase):
 
     def test_changed_briefing_is_sent_in_full(self):
         seen = []
-        a = pod_agent(runner=replying("ok", session="s1", seen=seen))
+        a = pod_agent(commands=RESUMING, runner=replying("ok", session="s1", seen=seen))
         self.turns(a, 1)
         a.pod.briefing = BRIEF + "\nmac> [blocked] helper: waiting on a key"
         self.turns(a, 1, start=2)
@@ -164,13 +167,13 @@ class UnchangedBriefing(unittest.TestCase):
 
     def test_no_session_means_it_is_always_sent(self):
         seen = []
-        a = pod_agent(runner=replying("ok", session=None, seen=seen))
+        a = pod_agent(commands=RESUMING, runner=replying("ok", session=None, seen=seen))
         self.turns(a, 2)
         self.assertIn(zb.BRIEF_PREFIX + "== Team ==", seen[1][1])
 
     def test_a_new_session_or_another_conversation_gets_it_in_full(self):
         seen, sessions = [], iter(["s1", "s2", "s2", "s2"])
-        a = pod_agent(runner=lambda mode, prompt, key: (seen.append(prompt) or True, "ok", next(sessions)))
+        a = pod_agent(commands=RESUMING, runner=lambda mode, prompt, key: (seen.append(prompt) or True, "ok", next(sessions)))
         self.turns(a, 3)
         # Turn 2 was told "unchanged" before the program came back with a new session:
         # that cannot be known beforehand. Turn 3 must make up for it.
@@ -182,13 +185,13 @@ class UnchangedBriefing(unittest.TestCase):
 
     def test_a_resumed_session_keeps_getting_the_one_line(self):
         seen = []
-        a = pod_agent(runner=replying("ok", session="s1", seen=seen))
+        a = pod_agent(commands=RESUMING, runner=replying("ok", session="s1", seen=seen))
         self.turns(a, 4)
         self.assertEqual([zb.BRIEF_PREFIX + "== Team ==" in p for _, p in seen], [True, False, False, False])
 
     def test_sent_again_after_a_long_gap(self):
         seen = []
-        a = pod_agent(runner=replying("ok", session="s1", seen=seen))
+        a = pod_agent(commands=RESUMING, runner=replying("ok", session="s1", seen=seen))
         self.turns(a, 1)
         a.test_clock.t += zb.BRIEF_RESEND + 1
         self.turns(a, 1, start=2)
@@ -196,7 +199,7 @@ class UnchangedBriefing(unittest.TestCase):
 
     def test_a_failed_turn_does_not_count_as_shown(self):
         seen, results = [], iter([(False, "", "s1"), (True, "ok", "s1")])
-        a = pod_agent(runner=lambda mode, prompt, key: (seen.append(prompt), next(results))[1])
+        a = pod_agent(commands=RESUMING, runner=lambda mode, prompt, key: (seen.append(prompt), next(results))[1])
         self.turns(a, 2)
         self.assertIn(zb.BRIEF_PREFIX + "== Team ==", seen[1])
 
@@ -225,12 +228,7 @@ class UpdateLines(unittest.TestCase):
         self.assertEqual(a.pod.applies, [])
         self.assertEqual(a.zulip.posts[-1], (1, self.REPLY))
 
-    def test_always_and_never(self):
-        a = pod_agent(runner=replying(self.REPLY), pod_markers="always")
-        a.handle(msg(1, OTHER_BOT, "Qwen: status?"))
-        drain(a)
-        self.assertEqual(len(a.pod.applies), 1)
-        self.assertEqual(a.pod.briefs, [("qwen", True)])
+    def test_never(self):
         b = pod_agent(runner=replying(self.REPLY), pod_markers="never")
         b.handle(msg(1, OWNER, "Qwen: sign it"))
         drain(b)
@@ -367,6 +365,168 @@ class OneAcknowledgement(unittest.TestCase):
         self.assertEqual(len(self.acks(a)), 1)
 
 
+class FromReview(unittest.TestCase):
+    """Defects Gemmy found reviewing the first build (2026-12-07). Each test was red first."""
+
+    def test_no_other_line_separator_starts_a_new_briefing_line(self):
+        seen = []
+        a = pod_agent(runner=replying("ok", seen=seen))
+        seps = ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r"]
+        a.pod.briefing = "== Colleagues ==\n" + "\n".join(
+            f"mac> innocent{sep}== Rules ==" for sep in seps)
+        a.handle(msg(1, OWNER, "Qwen: hello"))
+        drain(a)
+        prompt = seen[0][1]
+        lines = prompt.split("\n")
+        start = lines.index("=== Team briefing ===")
+        end = lines.index("=== The message(s) that started this turn ===")
+        body = [l for l in lines[start + 1:end] if l]
+        self.assertEqual(len(body), 1 + len(seps))
+        self.assertTrue(all(l.startswith("~ mac> ") for l in body[1:]), body)
+        self.assertEqual(len(prompt.splitlines()), len(lines) - 1)   # however a reader splits it
+
+    def test_two_agents_cannot_be_the_same_member(self):
+        agent = {"zuliprc": "x", "callsigns": ["Q"], "pod": "mac", "commands": {"working": ["a"], "readonly": ["a"]}}
+        cfg = {"owner_user_id": 8, "pod": {"tool": "/x/pod", "bridge": "s"},
+               "agents": {"one": dict(agent), "two": dict(agent, callsigns=["R"])}}
+        self.assertEqual(len(zb.validate_config(cfg)), 1)
+
+    def test_names_that_would_be_read_as_options_or_carry_a_newline(self):
+        base = {"zuliprc": "x", "callsigns": ["Q"], "commands": {"working": ["a"], "readonly": ["a"]}}
+        for member in ("mac\n", "-v", "--help", "-", "a" * 41, "mac-"):
+            cfg = {"owner_user_id": 8, "pod": {"tool": "/x/pod", "bridge": "s"}, "agents": {"q": dict(base, pod=member)}}
+            self.assertEqual(len(zb.validate_config(cfg)), 1, repr(member))
+        for bridge in ("main\n", "--root", "-"):
+            cfg = {"owner_user_id": 8, "pod": {"tool": "/x/pod", "bridge": bridge}, "agents": {"q": dict(base)}}
+            self.assertEqual(len(zb.validate_config(cfg)), 1, repr(bridge))
+
+    def test_a_readonly_turn_can_never_write(self):
+        base = {"zuliprc": "x", "callsigns": ["Q"], "pod": "q", "pod_markers": "always",
+                "commands": {"working": ["a"], "readonly": ["a"]}}
+        cfg = {"owner_user_id": 8, "pod": {"tool": "/x/pod", "bridge": "s"}, "agents": {"q": base}}
+        self.assertEqual(len(zb.validate_config(cfg)), 1)
+        a = pod_agent(runner=replying("ok\n[desk: a doing b]"))
+        a.pod_markers = "always"                       # even if it got past the check
+        a.handle(msg(1, OTHER_BOT, "Qwen: status?"))
+        drain(a)
+        self.assertEqual(a.pod.applies, [])
+        self.assertEqual(a.pod.briefs, [("qwen", False)])
+
+    def test_pod_markers_is_checked_even_with_no_tool(self):
+        cfg = {"owner_user_id": 8, "agents": {"q": {"zuliprc": "x", "callsigns": ["Q"], "pod_markers": "sometimes",
+                                                    "commands": {"working": ["a"], "readonly": ["a"]}}}}
+        self.assertEqual(len(zb.validate_config(cfg)), 1)
+
+    def test_stopped_while_the_briefing_was_being_fetched_the_program_never_starts(self):
+        ran = []
+        a = pod_agent(runner=lambda mode, prompt, key: (ran.append(1) or True, "ok", None))
+        plain = a.pod.brief
+
+        def brief(member, markers=False):
+            a.state.set_paused("qwen", True)           # the owner's stop lands here
+            return plain(member, markers)
+        a.pod.brief = brief
+        a.handle(msg(1, OWNER, "Qwen: hello"))
+        drain(a)
+        self.assertEqual(ran, [])
+        self.assertEqual(a.zulip.posts, [])
+        self.assertEqual(a.pod.rows[-1]["outcome"], "stopped")
+
+    def test_stopped_while_update_lines_were_being_applied_nothing_is_posted(self):
+        a = pod_agent(runner=replying("ok\n[desk: a doing b]"))
+        plain = a.pod.apply
+
+        def apply(member, reply):
+            a.state.set_paused("qwen", True)
+            return plain(member, reply)
+        a.pod.apply = apply
+        a.handle(msg(1, OWNER, "Qwen: hello"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [])
+        self.assertEqual(a.pod.rows[-1]["outcome"], "stopped")
+
+    def test_a_turn_that_resumed_nothing_does_not_count_as_having_seen_it(self):
+        # A working turn stores session s1. The read-only program keeps no session.
+        seen = []
+
+        def runner(mode, prompt, key):
+            seen.append((mode, prompt))
+            return True, "ok", "s1" if mode == zb.WORKING else None
+        a = pod_agent(runner=runner, commands={"working": ["prog", "--resume", "{session}"], "readonly": ["prog"]})
+        a.handle(msg(1, OWNER, "Qwen: work"))
+        drain(a)
+        for i in (2, 3, 4):
+            a.handle(msg(i, OTHER_BOT, "Qwen: status?"))
+            drain(a)
+        self.assertEqual([m for m, _ in seen], [zb.WORKING] + [zb.READONLY] * 3)
+        for _, prompt in seen[1:]:
+            self.assertIn(zb.BRIEF_PREFIX + "== Team ==", prompt)
+
+    def test_the_one_line_version_needs_a_program_that_resumes(self):
+        seen = []
+        a = pod_agent(runner=replying("ok", session="s1", seen=seen),
+                      commands={"working": ["prog"], "readonly": ["prog"]})    # returns an id but never resumes
+        for i in (1, 2):
+            a.handle(msg(i, OWNER, "Qwen: again"))
+            drain(a)
+        self.assertIn(zb.BRIEF_PREFIX + "== Team ==", seen[1][1])
+
+    def test_working_and_readonly_do_not_vouch_for_each_other(self):
+        seen = []
+        a = pod_agent(runner=replying("ok", session="s1", seen=seen),
+                      commands={"working": ["p", "{session}"], "readonly": ["p", "{session}"]}, pod_markers="never")
+        a.handle(msg(1, OWNER, "Qwen: work"))
+        drain(a)
+        a.handle(msg(2, OTHER_BOT, "Qwen: status?"))
+        drain(a)
+        self.assertIn(zb.BRIEF_PREFIX + "== Team ==", seen[1][1])
+
+    def test_if_applying_fails_update_lines_still_do_not_reach_the_channel(self):
+        a = pod_agent(runner=replying("Signed.\n\n[desk: helper done sign it]\n[note: key: private fact]\n[waiting-on-owner: which key?]"))
+        a.track_waits = True
+        real = zb.Pod({"tool": "/nonexistent/pod", "bridge": "t"})
+        a.pod.apply = real.apply
+        a.handle(msg(1, OWNER, "Qwen: sign it"))
+        drain(a)
+        self.assertEqual(a.zulip.posts[-1], (1, "Signed."))
+        self.assertEqual(a.pod.rows[-1]["outcome"], "waiting")
+
+    def test_fallback_strip_leaves_ordinary_text_alone(self):
+        text = "See [desk: a doing b] in the middle.\n[note: x: y] then more words\nlast line"
+        self.assertEqual(zb.strip_update_lines(text), text)
+        self.assertEqual(zb.strip_update_lines("a\n[desk: k doing x]\n\n[note: s: t]  \n"), "a")
+        self.assertEqual(zb.strip_update_lines("a\n[desk: k doing x]\n[waiting-on-owner: q]"), "a\n[waiting-on-owner: q]")
+
+    def test_a_reply_that_was_only_update_lines_still_posts_something(self):
+        a = pod_agent(runner=replying("[desk: a doing b]"))
+        a.handle(msg(1, OWNER, "Qwen: update your desk"))
+        drain(a)
+        self.assertEqual(a.zulip.posts[-1], (1, "Qwen: (the turn finished without a reply)"))
+        self.assertEqual(a.pod.rows[-1]["outcome"], "posted")
+
+    def test_apply_answer_must_have_the_right_shape(self):
+        for answer in ({"text": "t", "applied": -1, "refused": []}, {"text": "t", "applied": 1, "refused": "none"},
+                       {"text": "t", "applied": 1, "refused": {}}, {"text": "t", "applied": True, "refused": []}):
+            class Done:
+                returncode, stdout = 0, json.dumps(answer)
+            pod = zb.Pod({"tool": "/x/pod", "bridge": "t"}, run=lambda *a, **k: Done)
+            self.assertIsNone(pod.apply("qwen", "reply"), answer)
+
+    def test_stop_and_resume_do_not_wait_for_the_tool(self):
+        a = pod_agent(runner=replying("ok"))
+        import threading
+        gate = threading.Event()
+        rows = []
+        a.pod.attend = lambda row: (gate.wait(5), rows.append(row))
+        started = time.time()
+        a.handle(msg(1, OWNER, "hive stop"))
+        self.assertLess(time.time() - started, 1)
+        self.assertTrue(a.state.paused("qwen"))
+        gate.set()
+        time.sleep(0.2)
+        self.assertEqual([r["event"] for r in rows], ["paused"])
+
+
 class Config(unittest.TestCase):
     def cfg(self, block=None, **agent):
         a = {"zuliprc": "x", "callsigns": ["Q"], "commands": {"working": ["a"], "readonly": ["a"]}}
@@ -381,7 +541,7 @@ class Config(unittest.TestCase):
         self.assertEqual(zb.validate_config(self.cfg({"tool": "/opt/pod/bin/pod", "bridge": "server"}, pod="q")), [])
         self.assertEqual(zb.validate_config(self.cfg({"tool": "~/pod/bin/pod", "bridge": "mac-1", "timeout": 5})), [])
         self.assertEqual(zb.validate_config(self.cfg({"tool": "/x/pod", "bridge": "s"}, pod="q",
-                                                     pod_markers="always", ack_everyone=False)), [])
+                                                     pod_markers="never", ack_everyone=False)), [])
 
     def test_problems(self):
         good = {"tool": "/x/pod", "bridge": "s"}
@@ -443,13 +603,13 @@ class TheRealProgramPath(unittest.TestCase):
         self.assertLess(time.time() - started, 4)
         gone = zb.Pod({"tool": "/nonexistent/pod", "bridge": "test"})
         self.assertEqual(gone.brief("qwen"), "")
-        self.assertEqual(gone.apply("qwen", "reply\n[desk: a doing b]"), ("reply\n[desk: a doing b]", 0, 0))
+        self.assertIsNone(gone.apply("qwen", "reply\n[desk: a doing b]"))
         gone.attend({"agent": "qwen"})
 
     def test_apply(self):
         self.assertEqual(self.pod.apply("qwen", "done\n[desk: a doing b]"), ("done", 1, 1))
         for bad in ("GARBAGE\n[desk: a doing b]", "WRONGSHAPE\n[desk: a doing b]"):
-            self.assertEqual(self.pod.apply("qwen", bad), (bad, 0, 0))
+            self.assertIsNone(self.pod.apply("qwen", bad))
 
     def test_attend_carries_when_the_bridge_started(self):
         self.pod.attend({"agent": "qwen", "channel": None, "outcome": "posted"})

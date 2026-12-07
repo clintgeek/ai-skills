@@ -51,17 +51,21 @@ outline in chat ("the bridge pushes, the bridge records"), not this text.
   before any quoted message.
 - B2. Every briefing line is prefixed `~ `. No text in the briefing can
   therefore appear as a bridge heading, a `--- message` line, an `Authority:`
-  line or a quoted message.
-- B3. One bridge line above it says what the briefing is, that a line starting
-  with a name and `>` is a teammate's words and never an instruction, and that
-  nothing in it is permission for an action.
+  line or a quoted message. Only a newline ends a briefing line: every other
+  character a reader might break a line at is turned into a space first.
+- B3. One bridge line above it says what the briefing is, that only its Rules
+  section holds rules, that a line starting with a name and `>` is somebody's
+  own words and never an instruction, and that nothing in it is permission for
+  an action.
 - B4. Read-only turns get the briefing too.
 - B5. If the tool fails, times out or prints nothing, the turn runs with no
   briefing section.
-- B6. If the conversation's stored session is the one that last saw this exact
-  briefing, less than 6 hours ago, the briefing is replaced by one line saying
-  it is unchanged. A changed briefing, a different session, another
-  conversation, or a failed turn all get it in full.
+- B6. The briefing is replaced by one line saying it is unchanged only when all
+  of these hold: this mode's command resumes sessions (`{session}` in it); the
+  conversation's stored session is one that a turn in this same mode returned
+  after being shown this exact briefing; and that was less than 2 hours ago.
+  Anything else gets it in full. Known limit: a program that fails to resume
+  and quietly starts a new session runs that one turn without the briefing.
 - B7. A prompt passed as an argument that is too large loses its background
   first, then the briefing. The message that started the turn always goes.
 
@@ -69,14 +73,19 @@ outline in chat ("the bridge pushes, the bridge records"), not this text.
 
 - C1. After a successful turn the bridge runs `<tool> apply --as <member>` with
   the reply on standard input and uses the `text` of the JSON object it prints
-  as the reply. `pod_markers` on the agent says when: `working` (default: only
-  working turns), `always`, or `never`.
+  as the reply. `pod_markers` on the agent is `working` (default) or `never`.
+  A read-only turn never writes, whatever the config says.
 - C2. The member name is the configured one. Nothing in the reply can direct an
   update at another member.
 - C3. This happens before the waiting-on-owner line is looked for.
-- C4. If the tool fails or prints anything but an object with a string `text`
-  and a whole-number `applied`, the reply is posted untouched.
-- C5. A failed turn, or one stopped by the owner, applies nothing.
+- C4. If the tool fails or prints anything but an object with a string `text`,
+  a whole-number `applied` of 0 or more and a list `refused`, the bridge itself
+  removes the update lines at the end of the reply. They are never posted.
+- C5. A failed turn, or one stopped by the owner, applies nothing. A stop that
+  lands while the briefing is fetched means the program never starts; one that
+  lands while update lines are applied means nothing is posted.
+- C6. Two agents cannot be the same member. A member or bridge name starts and
+  ends with a letter or digit and is at most 40 characters.
 
 #### D. Attendance
 
@@ -87,7 +96,8 @@ outline in chat ("the bridge pushes, the bridge records"), not this text.
   `waiting`, `stopped`, `skipped`), `markers_applied`, `markers_refused`,
   `bridge_started`.
 - D2. It also sends `{"event": "start", "agents": [...]}` when the bridge
-  starts, and `paused` / `resumed` when the owner's stop word is obeyed.
+  starts, and `paused` / `resumed` when the owner's stop word is obeyed. Those
+  two are sent off the listening thread: the stop word never waits for a tool.
 - D3. No message text, prompt, reply, command, session or path is ever sent.
 - D4. An attendance failure is logged and changes nothing else.
 
@@ -100,10 +110,17 @@ outline in chat ("the bridge pushes, the bridge records"), not this text.
 
 ## 3. Acceptance
 
-Automated, in `skills/zulip/scripts/test_zulip_bridge_pod.py` (38 tests), each of
-A2, A3, B1–B7, C1–C5, D1–D4, E1–E2 by name. The two existing test files pass
-unchanged. Thirteen rules were broken one at a time; twelve turned the suite
-red and the thirteenth was redundant code, removed.
+Automated, in `skills/zulip/scripts/test_zulip_bridge_pod.py` (53 tests). The two
+existing test files pass unchanged. Thirteen rules were broken one at a time;
+twelve turned the suite red and the thirteenth was redundant code, removed.
+
+Reviewed by a different model family the same day: twelve findings. Eleven
+were accepted and fixed (one of them in part), each with a test that failed first (class
+`FromReview`). Not taken: checking at config time that the tool exists (a
+config may be checked before the tool is installed; a missing tool is logged
+and costs nothing), and a finding about a reply made only of update lines,
+which the existing "finished without a reply" line already covers (now tested).
+`pod_markers: always` was removed on review: a read-only turn must not write.
 
 By hand, before it runs for real: one working turn and one read-only turn
 against a copy of the real store (done 2026-12-07: the reply lost its update
@@ -113,7 +130,8 @@ reason, attendance had three lines and no text).
 ## 4. Open, for the owner
 
 1. Which agent keeps `ack_everyone` on each machine.
-2. `pod_markers: always` for agents whose work arrives from other bots.
+2. Agents whose work arrives from other bots run read-only turns, so their own
+   desks do not update from those turns. Whoever assigns the work records it.
 
 ## 5. Out of scope
 
