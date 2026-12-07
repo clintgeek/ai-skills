@@ -65,7 +65,7 @@ USAGE_MIN_GAP = 1800           # seconds between usage posts for one bucket ...
 USAGE_MIN_TURNS = 3            # ... and this many turns of work since the last one
 USAGE_IDLE = 4 * 3600          # or the first turn after this long without one
 USAGE_TIMEOUT = 30             # a usage command that takes longer than this is abandoned
-USAGE_PARSERS = ("claude", "agy")
+USAGE_PARSERS = ("claude", "agy", "codex")
 WAIT_QUESTION_MAX = 140        # characters of an agent's question kept for the status endpoint
 STATUS_CLIENT_TIMEOUT = 5      # seconds a status client may take to send its request
 STATUS_TOKEN_MIN = 16          # characters; a shorter token is refused
@@ -524,7 +524,25 @@ def format_usage(parse, stdout, bucket, now, note=""):
                         continue        # a bucket that has never been touched has no reset time
                     window = {"weekly": "week", "5h": "five hours"}.get(b.get("window"), b.get("window") or b.get("name"))
                     rows.append((f"{g.get('name')} · {window}", round((1 - frac) * 100), reset.replace("T", " ").replace("Z", " UTC")))
-    except (ValueError, AttributeError, TypeError):
+        elif parse == "codex":          # the output of scripts/codex-usage.py
+            data = json.loads(stdout)
+            for lim in data.get("limits") or []:
+                pct, mins, at = lim.get("used_percent"), lim.get("window_minutes"), lim.get("resets_at")
+                if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+                    continue
+                if isinstance(mins, bool) or not isinstance(mins, (int, float)) or mins <= 0:
+                    window = "limit"
+                else:
+                    window = {300: "five hours", 1440: "day", 10080: "week", 43200: "30 days"}.get(
+                        int(mins), f"{mins / 1440:g} days" if mins >= 1440 else f"{mins / 60:g} hours")
+                name = lim.get("limit") or "codex"
+                reset = ""
+                if not isinstance(at, bool) and isinstance(at, (int, float)) and at > 0:
+                    reset = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(at))
+                rows.append((window if name == "codex" else f"{name} · {window}", round(pct), reset))
+            if rows and isinstance(data.get("plan"), str) and data["plan"]:
+                note = f"plan: {data['plan']}" + (f" · {note}" if note else "")
+    except (ValueError, AttributeError, TypeError, OverflowError, OSError):
         return None
     if not rows:
         return None

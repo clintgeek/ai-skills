@@ -1078,6 +1078,24 @@ class UsageFormat(unittest.TestCase):
                            ("agy", "{}"), ("agy", "[]"), ("agy", "garbage"), ("claude", "null")):
             self.assertIsNone(zb.format_usage(parse, out, "X", self.NOW), (parse, out))
 
+    def test_codex_limits_show_window_percent_reset_and_plan(self):
+        out = _json.dumps({"plan": "go", "limits": [
+            {"limit": "codex", "used_percent": 12.4, "window_minutes": 43200, "resets_at": 1799251822},
+            {"limit": "codex", "used_percent": 3, "window_minutes": 300, "resets_at": None},
+            {"limit": "big-model", "used_percent": 50, "window_minutes": 10080, "resets_at": 1799251822},
+            {"limit": "codex", "used_percent": "lots", "window_minutes": 300, "resets_at": 1}]})
+        t = zb.format_usage("codex", out, "ChatGPT / Codex", self.NOW, "shared with the owner")
+        self.assertIn("- 30 days: **12% used** · resets 20", t)
+        self.assertIn("- five hours: **3% used**\n", t)
+        self.assertIn("- big-model · week: **50% used**", t)
+        self.assertEqual(t.count("% used"), 3)
+        self.assertIn("*plan: go · shared with the owner*", t)
+
+    def test_codex_output_without_limits_gives_nothing_to_post(self):
+        for out in ("{}", "[]", "garbage", '{"plan": "go", "limits": []}', '{"limits": [{"used_percent": null}]}',
+                    '{"limits": [{"used_percent": 1, "window_minutes": 300, "resets_at": 1e300}]}'):
+            self.assertIsNone(zb.format_usage("codex", out, "X", self.NOW), out)
+
     def test_a_bad_fraction_is_skipped_not_fatal(self):
         bad = _json.loads(AGY_OUT)
         bad["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = "lots"
