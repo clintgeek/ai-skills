@@ -81,6 +81,8 @@ outline in chat ("the bridge pushes, the bridge records"), not this text.
 - C4. If the tool fails or prints anything but an object with a string `text`,
   a whole-number `applied` of 0 or more and a list `refused`, the bridge itself
   removes the update lines at the end of the reply. They are never posted.
+  The same holds for a member's turn in which nothing is applied (read-only,
+  or `never`): the lines are removed, applied nowhere, and not posted.
 - C5. A failed turn, or one stopped by the owner, applies nothing. A stop that
   lands while the briefing is fetched means the program never starts; one that
   lands while update lines are applied means nothing is posted.
@@ -110,7 +112,7 @@ outline in chat ("the bridge pushes, the bridge records"), not this text.
 
 ## 3. Acceptance
 
-Automated, in `skills/zulip/scripts/test_zulip_bridge_pod.py` (53 tests). The two
+Automated, in `skills/zulip/scripts/test_zulip_bridge_pod.py` (54 tests). The two
 existing test files pass unchanged. Thirteen rules were broken one at a time;
 twelve turned the suite red and the thirteenth was redundant code, removed.
 

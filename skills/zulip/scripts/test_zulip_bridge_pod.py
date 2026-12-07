@@ -137,7 +137,7 @@ class BriefingInThePrompt(unittest.TestCase):
         self.assertNotIn("Team briefing", seen[0][1])
         self.assertIn("| Qwen: hello there", seen[0][1])
         self.assertEqual(a.pod.applies, [])                    # it was never told about update lines
-        self.assertEqual(a.zulip.posts[-1], (1, "ok\n[desk: a doing b]"))
+        self.assertEqual(a.zulip.posts[-1], (1, "ok"))        # and they are still kept out of the channel
 
 
 RESUMING = {"working": ["prog", "--resume", "{session}"], "readonly": ["prog", "--resume", "{session}"]}
@@ -221,12 +221,13 @@ class UpdateLines(unittest.TestCase):
         self.assertEqual([m for m, _ in a.pod.applies], ["intern"])
         self.assertEqual(a.pod.briefs[0][0], "intern")
 
-    def test_readonly_turn_changes_nothing_by_default(self):
+    def test_readonly_turn_applies_nothing_and_posts_none_of_them(self):
+        # A resumed session may have learned the habit in a working turn.
         a = pod_agent(runner=replying(self.REPLY))
         a.handle(msg(1, OTHER_BOT, "Qwen: status?"))
         drain(a)
         self.assertEqual(a.pod.applies, [])
-        self.assertEqual(a.zulip.posts[-1], (1, self.REPLY))
+        self.assertEqual(a.zulip.posts[-1], (1, "Signed."))
 
     def test_never(self):
         b = pod_agent(runner=replying(self.REPLY), pod_markers="never")
@@ -234,6 +235,7 @@ class UpdateLines(unittest.TestCase):
         drain(b)
         self.assertEqual(b.pod.applies, [])
         self.assertEqual(b.pod.briefs, [("qwen", False)])
+        self.assertEqual(b.zulip.posts[-1], (1, "Signed."))
 
     def test_the_waiting_line_is_still_found_under_them(self):
         a = pod_agent(runner=replying("Need a call.\n[desk: helper blocked sign it | waits: chef]\n[waiting-on-owner: sign with which key?]"))

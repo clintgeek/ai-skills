@@ -1550,6 +1550,10 @@ class Agent:
             if self.state.paused(self.name):
                 self._attend_turn(att, "stopped")
                 return False   # stopped while the tool ran: say nothing more
+        elif self.pod is not None:
+            # Nothing is applied in this turn (read-only, or switched off), but a resumed
+            # session may still write the lines out of habit. They are not for the channel.
+            reply = strip_update_lines(reply)
         if shown is not None and session:
             # Only a session this very turn returned can be said to have seen it.
             self.state.set_brief_shown(self.name, key, dict(shown, session=session, mode=mode))
