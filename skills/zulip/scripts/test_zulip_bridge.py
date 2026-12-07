@@ -1476,6 +1476,446 @@ class AutoJoin(unittest.TestCase):
         cfg["agents"]["a"]["auto_join"] = True
         self.assertEqual(zb.validate_config(cfg), [])
 
+# --------------------------------------------------------------------------
+# Waiting on the owner, and the status endpoint that reports it.
+# --------------------------------------------------------------------------
+
+import http.client
+import json
+import socket
+import stat
+import threading
+
+
+class IdZulip(FakeZulip):
+    """Like the real one, reply() hands back the id Zulip gave the message."""
+
+    def __init__(self):
+        super().__init__()
+        self.next_id = 500
+        self.fail = False
+
+    def reply(self, m, text):
+        if self.fail:
+            raise OSError("zulip is down")
+        super().reply(m, text)
+        self.next_id += 1
+        return {"result": "success", "id": self.next_id}
+
+
+def wait_agent(replies=("ok",), track=True, path=None, **conf):
+    """An agent whose program answers with `replies`, one per turn."""
+    state = zb.State(path or os.path.join(tempfile.mkdtemp(), "state.json"))
+    base = {"zuliprc": "unused", "callsigns": ["Qwen"], "channels": ["qwenroom"],
+            "commands": {"working": ["true"], "readonly": ["true"]}}
+    base.update(conf)
+    calls, queue = [], list(replies)
+
+    def runner(mode, prompt, key):
+        calls.append((mode, prompt, key))
+        r = queue.pop(0) if queue else "ok"
+        return (False, "", None) if r is None else (True, r, None)
+
+    clock = Clock()
+    a = zb.Agent("qwen", base, OWNER, state, zulip=IdZulip(), runner=runner, clock=clock,
+                 hive_names=["qwen", "Qwen", "alpha", "Alpha"], delegators=[MANAGER], track_waits=track)
+    a.info["user_id"] = QWEN
+    a.calls, a.test_clock = calls, clock
+    return a
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def waits(a):
+    return a.state.waits(a.name)
+
+
+MARKED = "The migration is ready.\n\n[waiting-on-owner: Run the migration now or after the backup?]"
+
+
+class DeclaringAWait(unittest.TestCase):
+    def test_a_marker_in_an_owner_turn_is_removed_and_recorded(self):
+        a = wait_agent([MARKED])
+        a.handle(msg(1, OWNER, "Qwen: migrate", channel="ops", topic="db"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [(1, "The migration is ready.")])
+        self.assertEqual(waits(a), [{
+            "kind": "declared", "question": "Run the migration now or after the backup?", "message_id": 501,
+            "since": a.test_clock.t, "channel": "ops", "topic": "db"}])
+
+    def test_the_owner_turn_prompt_explains_the_marker_and_a_read_only_one_does_not(self):
+        a = wait_agent()
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        a.handle(msg(2, OTHER_BOT, "Qwen: look at this"))
+        drain(a)
+        by_mode = {c[0]: c[1] for c in a.calls}
+        self.assertIn("[waiting-on-owner:", by_mode[zb.WORKING])
+        self.assertNotIn("waiting-on-owner", by_mode[zb.READONLY])
+
+    def test_a_read_only_turn_loses_the_marker_and_records_nothing(self):
+        a = wait_agent([MARKED])
+        a.handle(msg(1, OTHER_BOT, "Qwen: what now"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [(1, "The migration is ready.")])
+        self.assertEqual(waits(a), [])
+
+    def test_a_passed_on_order_counts_as_the_owners_turn(self):
+        a = wait_agent([MARKED])
+        a.zulip.by_id[10] = msg(10, OWNER, "do the migration", channel="ops", topic="db", age=5)
+        a.handle(msg(11, MANAGER, "Qwen: please do it [order #10]", channel="ops", topic="db"))
+        drain(a)
+        self.assertEqual([w["kind"] for w in waits(a)], ["declared"])
+
+    def test_a_marker_that_is_not_the_last_line_is_plain_text(self):
+        text = "[waiting-on-owner: early]\nThen I carried on and finished."
+        a = wait_agent([text])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [(1, text)])
+        self.assertEqual(waits(a), [])
+
+    def test_a_marker_inside_a_code_block_or_a_quote_is_plain_text(self):
+        fenced = "The syntax is:\n```\n[waiting-on-owner: example]"
+        quoted = "You wrote:\n> [waiting-on-owner: example]"
+        ticked = "Done.\n`[waiting-on-owner: example]`"
+        for text in (fenced, quoted, ticked):
+            a = wait_agent([text])
+            a.handle(msg(1, OWNER, "Qwen: go"))
+            drain(a)
+            self.assertEqual(a.zulip.posts, [(1, text)], text)
+            self.assertEqual(waits(a), [], text)
+
+    def test_a_bold_marker_still_counts(self):
+        a = wait_agent(["Ready.\n**[waiting-on-owner: Ship it?]**"])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [(1, "Ready.")])
+        self.assertEqual(waits(a)[0]["question"], "Ship it?")
+
+    def test_a_marker_with_nothing_else_posts_the_question(self):
+        a = wait_agent(["[waiting-on-owner: Which database?]"])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [(1, "Which database?")])
+        self.assertEqual(waits(a)[0]["kind"], "declared")
+
+    def test_a_last_line_ending_in_a_question_mark_is_a_softer_wait(self):
+        text = "I found two ways.\n\nWhich one do you want?"
+        a = wait_agent([text])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [(1, text)])
+        self.assertEqual([(w["kind"], w["question"]) for w in waits(a)], [("question", "Which one do you want?")])
+
+    def test_a_question_in_a_read_only_turn_or_mid_reply_or_quoted_is_not_a_wait(self):
+        a = wait_agent(["Which one do you want?"])
+        a.handle(msg(1, OTHER_BOT, "Qwen: thoughts"))
+        drain(a)
+        self.assertEqual(waits(a), [])
+        for text in ("Which one? I picked the first.\nDone.", "You asked:\n> is it done?", "Done.\n```\nwhy?"):
+            a = wait_agent([text])
+            a.handle(msg(1, OWNER, "Qwen: go"))
+            drain(a)
+            self.assertEqual(waits(a), [], text)
+
+    def test_nothing_is_recorded_when_the_reply_never_reached_zulip(self):
+        a = wait_agent([MARKED])
+        a.zulip.fail = True
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(waits(a), [])
+
+    def test_nothing_is_recorded_when_the_turn_failed(self):
+        a = wait_agent([None])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(waits(a), [])
+
+    def test_nothing_is_recorded_when_the_turn_was_stopped(self):
+        a = wait_agent()
+
+        def runner(mode, prompt, key):
+            a.state.set_paused(a.name, True)      # hive stop landed while the program ran
+            return True, MARKED, None
+        a.runner = runner
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [])
+        self.assertEqual(waits(a), [])
+
+    def test_the_question_is_one_clean_short_line(self):
+        nasty = "first\tpart\x00\x1b[31m " + "x" * 500
+        q = zb.one_line(nasty + "\nsecond line")
+        self.assertLessEqual(len(q), 140)
+        self.assertNotRegex(q, r"[\x00-\x1f\x7f]")
+        self.assertTrue(q.startswith("first part"))
+        a = wait_agent(["Long one:\n" + "really " * 100 + "sure?"])
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertLessEqual(len(waits(a)[0]["question"]), 140)
+
+
+class ClearingAWait(unittest.TestCase):
+    def waiting(self):
+        a = wait_agent([MARKED, MARKED, MARKED])
+        a.handle(msg(1, OWNER, "Qwen: migrate", channel="ops", topic="db"))
+        drain(a)
+        self.assertEqual(len(waits(a)), 1)
+        return a
+
+    def test_the_owner_speaking_in_the_topic_clears_it_without_starting_a_turn(self):
+        a = self.waiting()
+        a.handle(msg(600, OWNER, "after the backup", channel="ops", topic="db"))   # names nobody, not our channel
+        drain(a)
+        self.assertEqual(waits(a), [])
+        self.assertEqual(len(a.calls), 1)
+
+    def test_a_message_to_another_agent_in_the_topic_still_clears_it(self):
+        a = self.waiting()
+        a.handle(msg(600, OWNER, "Alpha: you take it", channel="ops", topic="db"))
+        self.assertEqual(waits(a), [])
+
+    def test_the_owner_elsewhere_does_not_clear_it(self):
+        a = self.waiting()
+        a.handle(msg(600, OWNER, "unrelated", channel="ops", topic="other"))
+        a.handle(msg(601, OWNER, "unrelated", channel="elsewhere", topic="db"))
+        a.handle(msg(602, OWNER, "unrelated", dm=True))
+        self.assertEqual([(w["channel"], w["topic"], w["message_id"]) for w in waits(a)], [("ops", "db", 501)])
+
+    def test_someone_else_in_the_topic_does_not_clear_it(self):
+        a = self.waiting()
+        m = msg(600, OTHER_BOT, "after the backup", channel="ops", topic="db")
+        m["sender_full_name"] = "Owner"
+        a.handle(m)
+        self.assertEqual(len(waits(a)), 1)
+
+    def test_an_owner_message_older_than_the_wait_does_not_clear_it(self):
+        a = self.waiting()
+        a.handle(msg(400, OWNER, "sent before the question was posted", channel="ops", topic="db"))
+        self.assertEqual(len(waits(a)), 1)
+
+    def test_it_clears_while_the_agent_is_paused(self):
+        a = self.waiting()
+        a.state.set_paused(a.name, True)
+        a.handle(msg(600, OWNER, "after the backup", channel="ops", topic="db"))
+        self.assertEqual(waits(a), [])
+
+    def test_a_wait_survives_a_restart_and_a_late_owner_message_clears_it(self):
+        path = os.path.join(tempfile.mkdtemp(), "state.json")
+        a = wait_agent([MARKED], path=path)
+        a.handle(msg(1, OWNER, "Qwen: migrate", channel="ops", topic="db"))
+        drain(a)
+        b = wait_agent(path=path)                       # the bridge restarted
+        self.assertEqual(len(waits(b)), 1)
+        b.zulip.backlog = [msg(600, OWNER, "Qwen: after the backup", channel="ops", topic="db", age=zb.CATCH_UP_MAX_AGE + 60)]
+        b.catch_up()
+        drain(b)
+        self.assertEqual(waits(b), [])
+        self.assertEqual(b.calls, [])                   # too old to act on; clearing is all it did
+
+    def test_a_newer_wait_replaces_the_older_and_topics_are_kept_apart(self):
+        a = self.waiting()                              # waits in ops > db on #501
+        a.zulip.by_id[20] = msg(20, OWNER, "carry on", channel="ops", topic="db", age=5)
+        a.zulip.by_id[20]["id"] = 20
+        a.handle(msg(700, MANAGER, "Qwen: again [order #20]", channel="ops", topic="db"))
+        a.handle(msg(701, OWNER, "Qwen: and this", channel="ops", topic="cache"))
+        drain(a)
+        got = sorted((w["topic"], w["message_id"]) for w in waits(a))
+        self.assertEqual(got, [("cache", 503), ("db", 502)])
+
+    def test_a_direct_message_wait_is_cleared_by_the_owners_next_direct_message(self):
+        a = wait_agent([MARKED])
+        a.handle(msg(1, OWNER, "migrate", dm=True))
+        drain(a)
+        self.assertEqual([(w["channel"], w["topic"]) for w in waits(a)], [(None, None)])
+        a.handle(msg(600, OWNER, "hive stop", channel="ops", topic="db"))
+        self.assertEqual(len(waits(a)), 1)              # a stop elsewhere is not an answer here
+        a.handle(msg(601, OWNER, "ok", dm=True))
+        self.assertEqual(waits(a), [])
+
+
+class WaitsAreOffWithoutAStatusBlock(unittest.TestCase):
+    def test_without_the_feature_nothing_changes(self):
+        a = wait_agent([MARKED], track=False)
+        a.handle(msg(1, OWNER, "Qwen: go"))
+        drain(a)
+        self.assertEqual(a.zulip.posts, [(1, MARKED)])              # marker left alone
+        self.assertEqual(waits(a), [])
+        self.assertNotIn("waiting-on-owner", a.calls[0][1])
+        m = [msg(1, OWNER, "Qwen: go")]
+        self.assertEqual(zb.build_prompt("Qwen", zb.WORKING, m, OWNER),
+                         zb.build_prompt("Qwen", zb.WORKING, m, OWNER, wait_marker=True).replace(zb.WAIT_PROMPT + "\n", ""))
+
+    def test_main_turns_it_on_only_with_a_status_block(self):
+        src = read(os.path.join(os.path.dirname(os.path.abspath(__file__)), "zulip-bridge.py"))
+        self.assertIn('track_waits=cfg.get("status") is not None', src)
+        self.assertIn('if cfg.get("status") is not None:\n        start_status(', src)
+
+
+def serve(agents, token=None):
+    server = zb.make_status_server("127.0.0.1", 0, agents, token=token)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
+
+
+def fetch(port, method="GET", path="/status", headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        c.request(method, path, headers=headers or {})
+        r = c.getresponse()
+        return r.status, r.read(), dict(r.getheaders())
+    finally:
+        c.close()
+
+
+class StatusEndpoint(unittest.TestCase):
+    def setUp(self):
+        self.a = wait_agent([MARKED], workdir="/secret/work/dir",
+                            commands={"working": ["secret-cli", "--flag"], "readonly": ["secret-cli"]})
+        self.a.handle(msg(1, OWNER, "Qwen: the password is hunter2-in-the-message", channel="ops", topic="db"))
+        drain(self.a)
+        self.a.state.set_session(self.a.name, ("stream", "ops", "db"), "session-abc123")
+        self.server, self.port = serve([self.a])
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def test_it_reports_who_is_waiting_and_nothing_else(self):
+        code, body, headers = fetch(self.port)
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertNotIn("Python", headers.get("Server", ""))
+        data = json.loads(body)
+        self.assertEqual(set(data), {"generated_at", "agents"})
+        (agent,) = data["agents"]
+        self.assertEqual(agent, {
+            "name": "qwen", "display": "Qwen", "paused": False, "running": 0, "queued": 0,
+            "waits": [{"kind": "declared", "question": "Run the migration now or after the backup?",
+                       "channel": "ops", "topic": "db", "direct": False, "message_id": 501,
+                       "since": self.a.test_clock.t}]})
+        for leak in (b"hunter2", b"secret", b"session-abc123", b"unused", b"The migration is ready"):
+            self.assertNotIn(leak, body)
+
+    def test_it_reports_work_in_hand_and_a_pause(self):
+        self.a.state.set_paused(self.a.name, True)
+        with self.a.wake:
+            self.a.running = 1
+            self.a.pending.append((msg(9, OWNER, "x"), zb.WORKING, None))
+        agent = json.loads(fetch(self.port)[1])["agents"][0]
+        self.assertEqual((agent["paused"], agent["running"], agent["queued"]), (True, 1, 1))
+
+    def test_other_paths_and_methods_are_refused_and_change_nothing(self):
+        self.assertEqual(fetch(self.port, path="/")[0], 404)
+        self.assertEqual(fetch(self.port, path="/status/../state")[0], 404)
+        self.assertEqual(fetch(self.port, path="/status?x=1")[0], 200)
+        before = read(self.a.state.path)
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            self.assertEqual(fetch(self.port, method)[0], 405, method)
+        self.assertEqual(read(self.a.state.path), before)
+
+    def test_a_silent_client_holds_up_neither_a_turn_nor_the_stop_word(self):
+        idle = socket.create_connection(("127.0.0.1", self.port))
+        self.addCleanup(idle.close)
+        half = socket.create_connection(("127.0.0.1", self.port))
+        self.addCleanup(half.close)
+        half.sendall(b"GET /status HTTP/1.1\r\nHost: x\r\n")     # never finishes its request
+        started = time.time()
+        self.a.handle(msg(700, OWNER, "Qwen: another", channel="ops", topic="db"))
+        drain(self.a)
+        self.assertEqual(len(self.a.calls), 2)
+        self.a.handle(msg(701, OWNER, "hive stop"))
+        self.assertTrue(self.a.state.paused(self.a.name))
+        self.assertEqual(fetch(self.port)[0], 200)                 # and other readers are still served
+        self.assertLess(time.time() - started, 2)
+
+    def test_a_token_is_checked_on_every_request(self):
+        token = "t" * 32
+        server, port = serve([self.a], token=token)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.assertEqual(fetch(port)[0], 401)
+        self.assertEqual(fetch(port)[1], b"{}")
+        self.assertEqual(fetch(port, headers={"Authorization": "Bearer " + "x" * 32})[0], 401)
+        self.assertEqual(fetch(port, headers={"Authorization": "Bearer " + token[:-1]})[0], 401)
+        self.assertEqual(fetch(port, headers={"Authorization": token})[0], 401)
+        self.assertEqual(fetch(port, path="/nope")[0], 401)       # no hints about paths without it
+        self.assertEqual(fetch(port, "POST")[0], 401)
+        self.assertEqual(fetch(port, headers={"Authorization": "Bearer " + token})[0], 200)
+
+    def test_a_port_in_use_leaves_the_bridge_running(self):
+        logged = []
+        old, zb.log = zb.log, lambda *a: logged.append(" ".join(map(str, a)))
+        try:
+            got = zb.start_status({"bind": "127.0.0.1", "port": self.port}, [self.a])
+        finally:
+            zb.log = old
+        self.assertIsNone(got)
+        self.assertTrue(any("not started" in line for line in logged))
+        self.a.handle(msg(700, OWNER, "Qwen: another", channel="ops", topic="db"))
+        drain(self.a)
+        self.assertEqual(len(self.a.calls), 2)
+
+    def test_the_example_file_matches_what_the_endpoint_sends(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "status.example.json")) as f:
+            example = json.load(f)
+        real = json.loads(fetch(self.port)[1])
+        self.assertEqual(set(example), set(real))
+        self.assertEqual(set(example["agents"][0]), set(real["agents"][0]))
+        for w in (w for a in example["agents"] for w in a["waits"]):
+            self.assertEqual(set(w), set(real["agents"][0]["waits"][0]))
+            self.assertIn(w["kind"], ("declared", "question"))
+
+
+class StatusConfig(unittest.TestCase):
+    def cfg(self, **status):
+        c = {"owner_user_id": OWNER, "agents": {"alpha": {
+            "zuliprc": "x", "callsigns": ["Alpha"], "commands": {"working": ["true"], "readonly": ["true"]}}}}
+        if status:
+            c["status"] = status
+        return c
+
+    def token_file(self, text="t" * 32, mode=0o600):
+        path = os.path.join(tempfile.mkdtemp(), "token")
+        with open(path, "w") as f:
+            f.write(text + "\n")
+        os.chmod(path, mode)
+        return path
+
+    def test_no_block_and_a_loopback_block_are_fine(self):
+        self.assertEqual(zb.validate_config(self.cfg()), [])
+        for bind in ("127.0.0.1", "::1", "localhost"):
+            self.assertEqual(zb.validate_config(self.cfg(bind=bind, port=8787)), [], bind)
+
+    def test_beyond_loopback_a_token_file_is_required(self):
+        for bind in ("0.0.0.0", "192.168.1.10", "::", "bridge.example"):
+            self.assertTrue(zb.validate_config(self.cfg(bind=bind, port=8787)), bind)
+            self.assertEqual(zb.validate_config(self.cfg(bind=bind, port=8787, token_file=self.token_file())), [], bind)
+
+    def test_a_token_file_others_can_read_is_refused(self):
+        for mode in (0o644, 0o640, 0o604):
+            self.assertTrue(zb.validate_config(self.cfg(bind="0.0.0.0", port=8787, token_file=self.token_file(mode=mode))), oct(mode))
+
+    def test_a_missing_empty_or_short_token_is_refused(self):
+        self.assertTrue(zb.validate_config(self.cfg(bind="127.0.0.1", port=8787, token_file="/nonexistent/token")))
+        for text in ("", "short", "two words that are long enough"):
+            self.assertTrue(zb.validate_config(self.cfg(bind="127.0.0.1", port=8787, token_file=self.token_file(text))), text)
+
+    def test_bad_shapes_are_refused(self):
+        self.assertTrue(zb.validate_config({**self.cfg(), "status": "on"}))
+        for bad in ({"port": 8787}, {"bind": "", "port": 8787}, {"bind": "127.0.0.1"},
+                    {"bind": "127.0.0.1", "port": 0}, {"bind": "127.0.0.1", "port": True},
+                    {"bind": "127.0.0.1", "port": "8787"}, {"bind": "127.0.0.1", "port": 70000},
+                    {"bind": "127.0.0.1", "port": 8787, "token_file": 5}):
+            self.assertTrue(zb.validate_config(self.cfg(**bad)), bad)
+
+    def test_a_token_file_that_went_bad_after_the_check_starts_no_listener(self):
+        path = self.token_file()
+        os.chmod(path, 0o644)
+        self.assertIsNone(zb.start_status({"bind": "127.0.0.1", "port": 1, "token_file": path}, []))
+
 
 if __name__ == "__main__":
     unittest.main()

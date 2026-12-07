@@ -12,6 +12,9 @@
   "delegators": [],
   "state_path": "~/.config/zulip/bridge-state.json",
 
+  "_status": "Optional. A read-only endpoint, GET /status, saying which agents are working and which are waiting on the owner (see status.example.json). With this block an owner-started turn may end its reply with a last line of [waiting-on-owner: <question>]; the bridge removes the line and keeps the wait until the owner next posts in that conversation. Without the block there is no listener and no waits are kept. Any bind other than a loopback address needs token_file: a file (chmod 600) holding one token of 16 or more characters, sent by readers as 'Authorization: Bearer <token>'. To use it, rename _status_example to status.",
+  "_status_example": {"bind": "127.0.0.1", "port": 8787},
+
   "agents": {
     "qwen": {
       "_about": "A local model driven by a coding CLI. Sandboxed: it can write only inside workdir. A local model is slow through a coding CLI (minutes per task), so give it a long turn_timeout.",

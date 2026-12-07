@@ -1,0 +1,40 @@
+{
+  "generated_at": 1796608800.0,
+  "agents": [
+    {
+      "name": "alpha",
+      "display": "Alpha",
+      "paused": false,
+      "running": 1,
+      "queued": 0,
+      "waits": [
+        {
+          "kind": "declared",
+          "question": "Run the migration now or after tonight's backup?",
+          "channel": "ops",
+          "topic": "database",
+          "direct": false,
+          "message_id": 1234,
+          "since": 1796605200.0
+        },
+        {
+          "kind": "question",
+          "question": "Which of the two layouts do you want?",
+          "channel": null,
+          "topic": null,
+          "direct": true,
+          "message_id": 1240,
+          "since": 1796607000.0
+        }
+      ]
+    },
+    {
+      "name": "beta",
+      "display": "Beta",
+      "paused": true,
+      "running": 0,
+      "queued": 0,
+      "waits": []
+    }
+  ]
+}
