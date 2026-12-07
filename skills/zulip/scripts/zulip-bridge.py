@@ -511,6 +511,8 @@ def validate_config(cfg):
         if YOLO in cmds and (not isinstance(cmds[YOLO], list) or not cmds[YOLO]):
             problems.append(f"{where}.commands.yolo must be a command list")
         problems += validate_two_key(cfg, name, a, cmds, user_id)
+        if not isinstance(a.get("auto_join", False), bool):
+            problems.append(f"{where}.auto_join must be true or false")
         if a.get("output", "stdout") not in ("stdout", "file", "json"):
             problems.append(f"{where}.output must be stdout, file or json")
         if a.get("output") == "file":
@@ -622,7 +624,21 @@ class Zulip:
         return self.call("GET", "/users/me")
 
     def register(self):
-        return self.call("POST", "/register", {"event_types": json.dumps(["message"]), "apply_markdown": "false"})
+        # "stream" events say when a channel is created or opened up (auto_join).
+        return self.call("POST", "/register", {"event_types": json.dumps(["message", "stream"]), "apply_markdown": "false"})
+
+    def public_channels(self):
+        """Names of the public, live channels this account may join."""
+        res = self.call("GET", "/streams", {"include_public": "true", "include_subscribed": "false"})
+        return [s["name"] for s in res.get("streams", [])
+                if not s.get("invite_only") and not s.get("is_archived")]
+
+    def subscribed_channels(self):
+        return [s["name"] for s in self.call("GET", "/users/me/subscriptions").get("subscriptions", [])]
+
+    def join(self, names):
+        return self.call("POST", "/users/me/subscriptions",
+                         {"subscriptions": json.dumps([{"name": n} for n in names])})
 
     def events(self, queue_id, last_event_id):
         return self.call("GET", "/events", {"queue_id": queue_id, "last_event_id": str(last_event_id)}, timeout=110)
@@ -817,6 +833,7 @@ class Agent:
         self.info["other_names"] = {str(n).lower() for n in hive_names} - mine
         self.info["other_pattern"] = other_agent_pattern(self.info["other_names"])
         self.info["delegators"] = {d for d in delegators if isinstance(d, int) and not isinstance(d, bool)}
+        self.auto_join = conf.get("auto_join") is True
         self.background = int(conf.get("background_messages", BACKGROUND_MESSAGES))
         self.handled = collections.OrderedDict()   # message ids already dealt with
         self.max_turns = int(conf.get("max_turns_per_hour", 30))
@@ -1269,6 +1286,34 @@ class Agent:
                 f"Say again anything that still matters.{more}"
             ))
 
+    def join_new_channels(self):
+        """auto_join: subscribe this bot to every public channel it is not in.
+        Zulip delivers a channel's messages only to its subscribers (and to
+        anyone @-mentioned), so an agent that is meant to hear every channel is
+        deaf in a new one until it joins. Never raises: a failure here must not
+        stop the listener. Returns the names joined."""
+        if not self.auto_join:
+            return []
+        try:
+            have = {n.lower() for n in self.zulip.subscribed_channels()}
+            new = sorted(n for n in self.zulip.public_channels() if n.lower() not in have)
+            if new:
+                self.zulip.join(new)
+                log(self.name, "joined", ", ".join("#" + n for n in new))
+            return new
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError) as e:
+            log(self.name, f"could not join new channels ({e!r})")
+            return []
+
+    def on_event(self, ev):
+        if ev.get("type") == "message":
+            m = dict(ev.get("message") or {})
+            m["flags"] = ev.get("flags") or m.get("flags") or []
+            self.handle(m)
+        elif ev.get("type") == "stream" and ev.get("op") in ("create", "update"):
+            # a channel was made, or a private one was opened up
+            self.join_new_channels()
+
     def listen_forever(self):
         backoff = 1
         queue_id = None
@@ -1280,16 +1325,14 @@ class Agent:
                 if queue_id is None:
                     reg = self.zulip.register()
                     queue_id, last_event_id = reg["queue_id"], reg["last_event_id"]
+                    self.join_new_channels()
                     self.catch_up()
                     log(self.name, "listening as", self.zulip.email)
                 res = self.zulip.events(queue_id, last_event_id)
                 backoff = 1
                 for ev in res.get("events", []):
                     last_event_id = max(last_event_id, ev.get("id", -1))
-                    if ev.get("type") == "message":
-                        m = dict(ev.get("message") or {})
-                        m["flags"] = ev.get("flags") or m.get("flags") or []
-                        self.handle(m)
+                    self.on_event(ev)
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", "replace")
                 if "BAD_EVENT_QUEUE_ID" in body:

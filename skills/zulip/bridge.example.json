@@ -34,6 +34,8 @@
       "callsigns": ["Example"],
       "_channels": "Channels where every message from the owner is for this agent, named or not. [\"*\"] means every channel the bot is subscribed to: use it for one front-desk agent only. A message that addresses another agent in `hive_names` (callsign at the start of a line or sentence, or an @-mention) is left to that agent.",
       "channels": ["<channel-name>"],
+      "_auto_join": "true = the bridge subscribes this bot to every public channel it is not in, at start and whenever a channel is created or made public. Zulip delivers a channel's messages only to subscribers (and to anyone @-mentioned), so without this a [\"*\"] agent hears nothing in a new channel until someone subscribes its bot. Private channels are never joined.",
+      "auto_join": false,
       "max_turns_per_hour": 30,
       "turn_timeout": 600,
       "workdir": "~/path/to/project",

@@ -1400,5 +1400,82 @@ class UsageTimer(unittest.TestCase):
             self.assertTrue(zb.validate_config(c), bad)
 
 
+class AutoJoin(unittest.TestCase):
+    """auto_join: the bot is subscribed to public channels it is not in."""
+
+    def agent(self, auto=True, public=("general", "NewRoom"), mine=("General",)):
+        a = make_agent(auto_join=auto) if auto is not None else make_agent()
+        calls = a.calls
+        z = a.zulip
+        z.public, z.mine, z.joined, z.fail = list(public), list(mine), [], None
+
+        def public_channels():
+            if z.fail:
+                raise z.fail
+            return list(z.public)
+
+        def join(names):
+            z.joined.append(list(names))
+            z.mine += names
+
+        z.public_channels = public_channels
+        z.subscribed_channels = lambda: list(z.mine)
+        z.join = join
+        return a, calls
+
+    def test_joins_only_what_it_is_not_in_ignoring_case(self):
+        a, _ = self.agent()
+        self.assertEqual(a.join_new_channels(), ["NewRoom"])
+        self.assertEqual(a.zulip.joined, [["NewRoom"]])
+
+    def test_nothing_new_means_no_call(self):
+        a, _ = self.agent(public=("general",))
+        self.assertEqual(a.join_new_channels(), [])
+        self.assertEqual(a.zulip.joined, [])
+
+    def test_off_unless_asked_for(self):
+        for auto in (None, False):
+            a, _ = self.agent(auto=auto)
+            self.assertEqual(a.join_new_channels(), [])
+            self.assertEqual(a.zulip.joined, [])
+
+    def test_a_new_channel_event_joins_it(self):
+        a, calls = self.agent(public=("general",))
+        a.zulip.public.append("Fresh")
+        a.on_event({"type": "stream", "op": "create", "streams": [{"name": "Fresh"}]})
+        self.assertEqual(a.zulip.joined, [["Fresh"]])
+        a.on_event({"type": "stream", "op": "delete"})
+        self.assertEqual(a.zulip.joined, [["Fresh"]])
+        self.assertEqual(calls, [])
+
+    def test_a_failure_is_swallowed(self):
+        import urllib.error
+        a, _ = self.agent()
+        for err in (urllib.error.URLError("down"), TimeoutError(), KeyError("streams")):
+            a.zulip.fail = err
+            self.assertEqual(a.join_new_channels(), [])
+        self.assertEqual(a.zulip.joined, [])
+
+    def test_message_events_still_reach_handle(self):
+        a, _ = self.agent()
+        seen = []
+        a.handle = seen.append
+        a.on_event({"type": "message", "message": {"id": 5}, "flags": ["mentioned"]})
+        self.assertEqual(seen, [{"id": 5, "flags": ["mentioned"]}])
+
+    def test_public_channels_leaves_out_private_and_archived(self):
+        z = zb.Zulip.__new__(zb.Zulip)
+        z.call = lambda *a, **k: {"streams": [
+            {"name": "open"}, {"name": "secret", "invite_only": True}, {"name": "old", "is_archived": True}]}
+        self.assertEqual(z.public_channels(), ["open"])
+
+    def test_config_wants_a_real_boolean(self):
+        cfg = {"owner_user_id": 1, "agents": {"a": {"zuliprc": "x", "callsigns": ["A"], "auto_join": "yes",
+               "commands": {"working": ["true"], "readonly": ["true"]}}}}
+        self.assertTrue(any("auto_join" in p for p in zb.validate_config(cfg)))
+        cfg["agents"]["a"]["auto_join"] = True
+        self.assertEqual(zb.validate_config(cfg), [])
+
+
 if __name__ == "__main__":
     unittest.main()
