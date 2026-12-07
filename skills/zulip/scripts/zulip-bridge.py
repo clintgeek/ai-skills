@@ -461,7 +461,7 @@ def _is_own_line(text, index):
         if inside:
             bare = line.strip()
             if bare and bare[0] == fence[0] and len(bare) - len(bare.lstrip(fence[0])) >= len(fence) \
-                    and not bare.strip("`~"):
+                    and not bare.strip(fence[0]):
                 fence, is_fence = None, True
         elif m:
             fence, is_fence = m.group(1), True
