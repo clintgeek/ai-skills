@@ -260,6 +260,115 @@ class Board(unittest.TestCase):
         self.assertNotIn("Open work orders", z.posts[0][2])
 
 
+class GemmyRound1(unittest.TestCase):
+    """Gemmy's review of work orders (#1068)."""
+
+    def test_close_matches_the_topic_without_case(self):
+        a = agent()
+        open_order(a, topic="Auth-Fix")
+        open_order(a, text="work order closed", mid=55, topic="auth-fix")
+        self.assertEqual(ask(a, topic="Auth-Fix"), [zb.READONLY])
+
+    def test_an_order_matches_its_topic_without_case(self):
+        a = agent()
+        open_order(a, topic="Auth-Fix")
+        self.assertEqual(ask(a, topic="auth-fix"), [zb.ORDER])
+
+    def test_a_hyphen_inside_a_word_is_not_the_separator(self):
+        self.assertIsNone(zb.parse_work_order("work order: dev-ops — check logs"))
+        self.assertEqual(zb.parse_work_order("work order: qwen - check logs")["agents"], ["qwen"])
+
+    def test_an_indented_code_block_is_not_an_order(self):
+        self.assertIsNone(zb.parse_work_order("    work order: qwen — parser"))
+        self.assertIsNone(zb.parse_work_order("\twork order: qwen — parser"))
+
+    def test_an_edited_or_moved_order_is_ignored(self):
+        for field in ("last_edit_timestamp", "last_moved_timestamp"):
+            a = agent()
+            m = msg(50, OWNER, "work order: qwen — parser", topic="parser")
+            m[field] = 999_999
+            a.handle(m); drain(a)
+            self.assertEqual(a.state.work_orders(), [], field)
+
+    def test_an_order_without_a_send_time_is_ignored(self):
+        a = agent()
+        m = msg(50, OWNER, "work order: qwen — parser", topic="parser")
+        m["timestamp"] = 0
+        a.handle(m); drain(a)
+        self.assertEqual(a.state.work_orders(), [])
+
+    def test_a_close_seen_before_its_order_still_counts(self):
+        a = agent()
+        open_order(a, text="work order closed", mid=55, age=0)
+        open_order(a, mid=50, age=60)          # older order, caught up after the close
+        self.assertEqual(ask(a), [zb.READONLY])
+
+    def test_a_new_order_after_a_close_works(self):
+        a = agent()
+        open_order(a, text="work order closed", mid=55, age=60)
+        open_order(a, mid=56, age=0)
+        self.assertEqual(ask(a), [zb.ORDER])
+
+    def test_a_batch_runs_as_an_order_only_if_every_message_qualifies(self):
+        # A backstop: take_batch already keeps modes apart, so this cannot be told apart
+        # from checking the last message alone. It pins the behaviour, not the guard.
+        a = agent()
+        open_order(a)
+        m1 = msg(60, MANAGER, "Qwen: first", topic="parser")
+        m2 = msg(61, MANAGER, "Qwen: second", topic="parser")
+        a.handle(m1); a.handle(m2)
+        a.state.close_work_orders("general", "parser", m1["timestamp"])   # closes the order for both
+        drain(a)
+        self.assertEqual([c[0] for c in a.calls], [zb.READONLY])
+
+    def test_nested_empty_command_does_not_crash_the_check(self):
+        cfg = {"owner_user_id": 8, "agents": {"s": {"zuliprc": "x", "callsigns": ["S"], "commands": {
+            "working": ["claude"], "readonly": ["claude"], "order": [[]]}}}}
+        self.assertTrue(zb.validate_config(cfg))
+
+    def test_deny_entries_must_belong_to_disallowed_tools(self):
+        cmd = ["claude", "-p", "--allowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowedTools", "Bash(x:*)"]
+        self.assertTrue(zb.order_command_problems("o", cmd))
+        joined = ["claude", "-p", "--disallowedTools", ",".join(zb.ORDER_DENY_CLAUDE)]
+        self.assertEqual(zb.order_command_problems("o", joined), [])
+
+    def test_codex_sandbox_must_be_the_flag_not_any_text(self):
+        self.assertTrue(zb.order_command_problems("o", ["codex", "exec", "echo workspace-write"]))
+        self.assertTrue(zb.order_command_problems("o", ["codex", "exec", "--sandbox", "danger-full-access"]))
+        self.assertEqual(zb.order_command_problems("o", ["codex", "exec", "-s", "workspace-write"]), [])
+
+    def test_the_prompt_says_guardrail_not_wall(self):
+        a = agent()
+        open_order(a)
+        ask(a)
+        self.assertIn("guardrail, not a wall", a.calls[-1][1] if a.calls else "")
+
+    def test_the_board_drops_an_order_once_its_agents_were_stopped(self):
+        a = agent()
+        open_order(a, age=60)
+        a.handle(msg(70, OWNER, "hive stop")); drain(a)
+
+        class Pod:
+            def board(self):
+                return "# Board\n"
+        z = BoardZulip()
+        zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0).tick()
+        self.assertNotIn("Open work orders", z.posts[0][2])
+
+
+class OrderEnvironment(unittest.TestCase):
+    def test_order_turns_use_order_env_not_working_env(self):
+        a = agent(working_env={"A": "working"}, order_env={"SSH_AUTH_SOCK": ""})
+        os.environ["SSH_AUTH_SOCK"] = "/tmp/agent.sock"
+        try:
+            env = a.turn_env(zb.ORDER)
+            self.assertNotIn("SSH_AUTH_SOCK", env)
+            self.assertNotIn("A", env)
+            self.assertEqual(a.turn_env(zb.WORKING)["A"], "working")
+        finally:
+            del os.environ["SSH_AUTH_SOCK"]
+
+
 class BoardZulip:
     def __init__(self):
         self.posts = []

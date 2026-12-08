@@ -186,9 +186,14 @@ def parse_hive_command(content):
 
 
 _WORK_ORDER = re.compile(
-    r"work\s+order\s*:\s*([A-Za-z0-9_][A-Za-z0-9_ ,]*?)\s*(?:—|–|--|-)\s*(.+?)"
+    r"work\s+order\s*:\s*([A-Za-z0-9_][A-Za-z0-9_ ,]*?)(?:\s*(?:—|–|--)\s*|\s+-\s+)(.+?)"
     r"(?:\s+for\s+(\d{1,3})\s*d(?:ays?)?)?[\s.]*$", re.IGNORECASE)
 _WORK_ORDER_CLOSED = re.compile(r"work\s+order\s+closed[\s.!]*$", re.IGNORECASE)
+
+
+def place_key(channel, topic):
+    """Zulip compares channel and topic names without case."""
+    return f"{str(channel or '').lower()}\x00{str(topic or '').lower()}"
 
 
 def parse_work_order(content):
@@ -198,8 +203,8 @@ def parse_work_order(content):
     A first line that is a quote or a code fence is someone else's words: nothing.
     """
     first = (content or "").split("\n", 1)[0]
-    if first.lstrip().startswith((">", "```", "~~~")):
-        return None
+    if first.lstrip().startswith((">", "```", "~~~")) or first.startswith(("    ", "\t")):
+        return None   # a quote, or a code block (fenced or indented): someone else's words
     line = re.sub(r"^[\s*_]+|[\s*_]+$", "", first)
     if _WORK_ORDER_CLOSED.fullmatch(line):
         return {"close": True}
@@ -225,14 +230,25 @@ def order_command_problems(where, cmd):
     bad = [b for b in ORDER_BYPASS if b in text]
     if bad:
         return [f"{where} may not carry {', '.join(bad)}: order turns must keep the tool guards"]
+    if not flat:
+        return [f"{where} must be a command list"]
     prog = os.path.basename(str(flat[0]))
     if prog == "claude":
-        missing = [d for d in ORDER_DENY_CLAUDE if d not in flat]
-        if "--disallowedTools" not in flat or missing:
+        # The entries must be the arguments of --disallowedTools itself (up to the next
+        # option), not text somewhere else on the line, such as under --allowedTools.
+        denied = []
+        if "--disallowedTools" in flat:
+            for p in flat[flat.index("--disallowedTools") + 1:]:
+                if str(p).startswith("-"):
+                    break
+                denied += [x.strip() for x in str(p).split(",")]
+        missing = [d for d in ORDER_DENY_CLAUDE if d not in denied]
+        if missing:
             return [f"{where} must deny these tools with --disallowedTools: " + ", ".join(missing or ORDER_DENY_CLAUDE)]
         return []
     if prog == "codex":
-        if "workspace-write" not in text and "read-only" not in text:
+        sandbox = [flat[i + 1] for i, p in enumerate(flat[:-1]) if p in ("--sandbox", "-s")]
+        if not sandbox or sandbox[-1] not in ("workspace-write", "read-only"):
             return [f"{where} must run codex in the workspace-write (or read-only) sandbox"]
         return []
     return [f"{where}: no known way to block risky tools for {prog!r}; leave commands.order out "
@@ -448,8 +464,9 @@ def build_prompt(agent_name, mode, msgs, owner_user_id, background=(), order=Non
             f"Authority: working under the owner's work order #{order.get('id')}: {order.get('scope')}. "
             "A teammate named you in that order's topic; the bridge checked the order. Local work only, inside "
             "that scope; risky actions (a push, a deploy, a delete, anything that leaves this machine) still "
-            "need the owner's go, and your tools refuse some of them. If the message asks for more than the "
-            "order covers, do not do it: say so in your reply."
+            "need the owner's go. Some commands are blocked for this turn as a guardrail, not a wall: do not try "
+            "to get round a block, and if the work needs a blocked command, stop and ask. If the message asks "
+            "for more than the order covers, do not do it: say so in your reply."
         )
     elif mode == WORKING and order is not None:
         lines.append(
@@ -1159,7 +1176,15 @@ class Board:
     def orders(self):
         """Open work orders, newest first, as board lines (#1061: they head the board)."""
         now = self.clock()
-        live = [r for r in self.state.work_orders() if not r.get("closed_at") and now <= r.get("expires_at", 0)]
+        def alive(r):
+            if r.get("closed_at") or now > r.get("expires_at", 0):
+                return False
+            if r.get("opened_at", 0) <= self.state.last_close(r.get("channel"), r.get("topic")):
+                return False
+            # Dead once every agent it names on this bridge was stopped after it opened.
+            stops = [self.state.stopped_at(a) for a in r.get("agents") or ()]
+            return not stops or not all(s >= r.get("opened_at", 0) for s in stops)
+        live = [r for r in self.state.work_orders() if alive(r)]
         live.sort(key=lambda r: r.get("opened_at", 0), reverse=True)
         out = []
         for r in live:
@@ -1492,16 +1517,24 @@ class State:
             return True
 
     def close_work_orders(self, channel, topic, when):
+        """Close every order in this topic opened at or before `when`, and remember the
+        close itself, so an order seen later (a catch-up out of order) cannot revive."""
+        where = place_key(channel, topic)
         with self.lock:
+            closes = self.data.setdefault("work_order_closes", {})
+            closes[where] = max(closes.get(where, 0), when)
             n = 0
             for rec in self.data.setdefault("work_orders", {}).values():
-                if (rec.get("channel", "").lower(), rec.get("topic")) == (channel.lower(), topic) \
+                if place_key(rec.get("channel"), rec.get("topic")) == where \
                         and not rec.get("closed_at") and rec.get("opened_at", 0) <= when:
                     rec["closed_at"] = when
                     n += 1
-            if n:
-                self._save()
+            self._save()
             return n
+
+    def last_close(self, channel, topic):
+        with self.lock:
+            return self.data.get("work_order_closes", {}).get(place_key(channel, topic), 0)
 
     def work_orders(self):
         with self.lock:
@@ -1578,7 +1611,9 @@ class Agent:
         self.family = conf.get("family")
         self.yolo_timeout = int(conf.get("yolo_timeout", YOLO_TIMEOUT))
         self.max_yolo = int(conf.get("max_yolo_turns_per_hour", YOLO_PER_HOUR))
-        self.envs = {WORKING: conf.get("working_env"), ORDER: conf.get("working_env"), YOLO: conf.get("yolo_env")}
+        # Order turns get their own environment (order_env), not the working one: an
+        # empty value there unsets a variable, e.g. SSH_AUTH_SOCK or a token (Gemmy, #1068).
+        self.envs = {WORKING: conf.get("working_env"), ORDER: conf.get("order_env"), YOLO: conf.get("yolo_env")}
         self.usage_conf = conf.get("usage")           # how to read this agent's quota; None = not tracked
         self.usage_where = dict(usage_where or {})    # channel, topic, thresholds
         self.usage_lock = threading.Lock()
@@ -1779,8 +1814,16 @@ class Agent:
         wo = parse_work_order(msg.get("content"))
         if not wo:
             return
+        when = msg.get("timestamp")
+        if isinstance(when, bool) or not isinstance(when, (int, float)) or when <= 0:
+            log(self.name, f"work order #{msg.get('id')} has no send time; ignored")
+            return
+        if msg.get("last_edit_timestamp") or msg.get("last_moved_timestamp"):
+            # Someone else may have moved it into another topic, or the text changed
+            # after it was sent: only an order as the owner sent it, where they sent it.
+            log(self.name, f"work order #{msg.get('id')} was edited or moved; ignored")
+            return
         key = conversation_key(msg)
-        when = msg.get("timestamp") or self.clock()
         if wo.get("close"):
             if self.state.close_work_orders(key[1], key[2], when):
                 log(self.name, f"work orders closed in {key[1]} > {key[2]} by #{msg.get('id')}")
@@ -1801,11 +1844,15 @@ class Agent:
         if msg.get("sender_id") not in self.info["delegators"] or self.state.paused(self.name):
             return None
         key = conversation_key(msg)
+        where = place_key(key[1], key[2])
         mine = {self.name.lower()} | {c.lower() for c in self.callsigns}
         stopped = self.state.stopped_at(self.name)
+        closed = self.state.last_close(key[1], key[2])
         best = None
         for rec in self.state.work_orders():
-            if (str(rec.get("channel", "")).lower(), rec.get("topic")) != (key[1].lower(), key[2]):
+            if place_key(rec.get("channel"), rec.get("topic")) != where:
+                continue
+            if rec.get("opened_at", 0) <= closed:
                 continue
             if not mine & set(rec.get("agents") or ()):
                 continue
@@ -1891,7 +1938,8 @@ class Agent:
         now = self.clock()
         if mode == ORDER:
             # Checked again here: an order closed, expired or stopped while this waited is gone.
-            order = self.work_order_for(batch[-1], now)
+            found = [self.work_order_for(m, now) for m in batch]
+            order = found[-1] if all(found) else None
             if order is None:
                 mode = READONLY
             else:
