@@ -2,8 +2,12 @@
 
 Run: python3 test_zulip_bridge_orders.py
 """
+import atexit
+import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -12,7 +16,24 @@ import test_zulip_bridge as tb  # noqa: E402
 zb, msg, drain, make_agent = tb.zb, tb.msg, tb.drain, tb.make_agent
 OWNER, MANAGER, OTHER_BOT = tb.OWNER, tb.MANAGER, tb.OTHER_BOT
 DENY = ["--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE)
-ORDER_CMD = ["claude", "-p", "--permission-mode", "auto"] + DENY
+_TMP = tempfile.mkdtemp(prefix="wo-sandbox-")
+atexit.register(shutil.rmtree, _TMP, True)
+
+
+def sandbox_file(name="sandbox.json", **changes):
+    """A sandbox settings file: the safe one, with any top-level sandbox keys changed."""
+    box = {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+           "network": {"allowedDomains": []}}
+    box.update(changes)
+    path = os.path.join(_TMP, name)
+    with open(path, "w") as f:
+        json.dump({"sandbox": box}, f)
+    return path
+
+
+SANDBOX = sandbox_file()
+SAFE = ["--restricted", "--settings", SANDBOX]
+ORDER_CMD = ["claude", "-p", "--permission-mode", "auto"] + SAFE + DENY
 
 
 def agent(**conf):
@@ -329,7 +350,7 @@ class GemmyRound1(unittest.TestCase):
     def test_deny_entries_must_belong_to_disallowed_tools(self):
         cmd = ["claude", "-p", "--allowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowedTools", "Bash(x:*)"]
         self.assertTrue(zb.order_command_problems("o", cmd))
-        joined = ["claude", "-p", "--disallowedTools", ",".join(zb.ORDER_DENY_CLAUDE)]
+        joined = ["claude", "-p"] + SAFE + ["--disallowedTools", ",".join(zb.ORDER_DENY_CLAUDE)]
         self.assertEqual(zb.order_command_problems("o", joined), [])
 
     def test_codex_sandbox_must_be_the_flag_not_any_text(self):
@@ -393,7 +414,7 @@ class GemmyRound2(unittest.TestCase):
 
     def test_claude_disallowed_tools_once_and_in_either_form(self):
         ok = zb.order_command_problems
-        self.assertEqual(ok("o", ["claude", "--disallowedTools=" + ",".join(zb.ORDER_DENY_CLAUDE)]), [])
+        self.assertEqual(ok("o", ["claude"] + SAFE + ["--disallowedTools=" + ",".join(zb.ORDER_DENY_CLAUDE)]), [])
         twice = ["claude", "--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowedTools", "Bash(x:*)"]
         self.assertTrue(any("once" in p for p in ok("o", twice)))
         alias = ["claude", "--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowed-tools=Bash(x:*)"]
@@ -409,6 +430,59 @@ class GemmyRound2(unittest.TestCase):
         z = BoardZulip()
         zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0, names={"Qwen": "qwen"}).tick()
         self.assertNotIn("Open work orders", z.posts[0][2])
+
+
+class ClaudeSandbox(unittest.TestCase):
+    """Mac's point (#1066): a deny list matches how a command starts; the sandbox must hold."""
+    def problems(self, cmd):
+        return zb.order_command_problems("o", ["claude", "-p"] + cmd + DENY)
+
+    def test_the_safe_command_passes(self):
+        self.assertEqual(self.problems(SAFE), [])
+        self.assertEqual(self.problems(["--restricted", "--settings=" + SANDBOX]), [])
+
+    def test_restricted_is_required(self):
+        self.assertTrue(any("--restricted" in p for p in self.problems(["--settings", SANDBOX])))
+
+    def test_settings_is_required_once_and_must_be_a_file(self):
+        self.assertTrue(self.problems(["--restricted"]))
+        self.assertTrue(self.problems(SAFE + ["--settings", SANDBOX]))
+        self.assertTrue(self.problems(["--restricted", "--settings", os.path.join(_TMP, "missing.json")]))
+        self.assertTrue(self.problems(["--restricted", "--settings", '{"sandbox":{"enabled":true}}']))
+
+    def test_add_dir_is_refused(self):
+        self.assertTrue(any("--add-dir" in p for p in self.problems(SAFE + ["--add-dir", "/home"])))
+
+    def test_each_widening_setting_is_refused(self):
+        cases = {
+            "off": {"enabled": False},
+            "escape": {"allowUnsandboxedCommands": True},
+            "escape-unset": {"allowUnsandboxedCommands": None},
+            "net": {"network": {"allowedDomains": ["github.com"]}},
+            "sock": {"network": {"allowUnixSockets": ["/var/run/docker.sock"]}},
+            "write": {"filesystem": {"allowWrite": ["~"]}},
+            "excluded": {"excludedCommands": ["git"]},
+        }
+        for name, change in cases.items():
+            path = sandbox_file(name + ".json", **change)
+            with self.subTest(name):
+                self.assertTrue(self.problems(["--restricted", "--settings", path]), name)
+
+    def test_permissions_may_not_add_directories(self):
+        path = os.path.join(_TMP, "dirs.json")
+        with open(path, "w") as f:
+            json.dump({"sandbox": json.load(open(SANDBOX))["sandbox"],
+                       "permissions": {"additionalDirectories": ["/home"]}}, f)
+        self.assertTrue(self.problems(["--restricted", "--settings", path]))
+
+    def test_a_settings_file_changed_after_start_drops_the_turn_to_read_only(self):
+        path = sandbox_file("later.json")
+        a = agent(commands={"order": ["claude", "-p", "--restricted", "--settings", path] + DENY})
+        open_order(a)
+        self.assertEqual(ask(a), [zb.ORDER])
+        sandbox_file("later.json", enabled=False)
+        a.calls.clear()
+        self.assertEqual(ask(a, mid=61), [zb.READONLY])
 
 
 class OrderEnvironment(unittest.TestCase):

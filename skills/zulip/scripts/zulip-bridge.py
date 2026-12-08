@@ -219,6 +219,67 @@ def parse_work_order(content):
     return {"agents": agents, "scope": scope[:300], "days": max(1, min(days, WORK_ORDER_MAX_DAYS))}
 
 
+def _flag_values(flat, names):
+    """Every value given to one of these flags, in either --flag value or --flag=value form."""
+    out = []
+    for i, p in enumerate(flat):
+        p = str(p)
+        if p in names:
+            out.append(str(flat[i + 1]) if i + 1 < len(flat) else "")
+        elif p.startswith(tuple(n + "=" for n in names)):
+            out.append(p.split("=", 1)[1])
+    return out
+
+
+def claude_sandbox_problems(where, flat):
+    """A Claude order turn must run Bash in Claude Code's own sandbox, with nothing able to widen
+    it: a deny list matches only how a command starts, and `sh -c` walks round it (#1066).
+    Tested on this box 2026-12-07: user settings carried additionalDirectories that made the
+    home directory writable inside the sandbox, hence --restricted."""
+    if "--restricted" not in [str(p) for p in flat]:
+        return [f"{where} must carry --restricted, so user, project and local settings cannot widen the sandbox"]
+    if _flag_values(flat, ("--add-dir",)):
+        return [f"{where} may not carry --add-dir: it widens what the turn may write"]
+    files = _flag_values(flat, ("--settings",))
+    if len(files) != 1:
+        return [f"{where} must give --settings once, naming the sandbox settings file"]
+    path = os.path.expanduser(files[0])
+    if files[0].lstrip().startswith("{") or "{" in files[0]:
+        return [f"{where} --settings must name a file, not inline JSON"]
+    try:
+        with open(path) as f:
+            conf = json.load(f)
+    except (OSError, ValueError) as e:
+        return [f"{where} --settings file {files[0]} cannot be read as JSON ({e.__class__.__name__})"]
+    if not isinstance(conf, dict):
+        return [f"{where} --settings file must hold a JSON object"]
+    box = conf.get("sandbox")
+    problems = []
+    if not isinstance(box, dict) or box.get("enabled") is not True:
+        problems.append("sandbox.enabled must be true")
+        box = box if isinstance(box, dict) else {}
+    if box.get("allowUnsandboxedCommands") is not False:
+        problems.append("sandbox.allowUnsandboxedCommands must be false")
+    net = box.get("network") or {}
+    if not isinstance(net, dict):
+        problems.append("sandbox.network must be an object")
+        net = {}
+    if net.get("allowedDomains"):
+        problems.append("sandbox.network.allowedDomains must be empty")
+    for k in ("allowUnixSockets", "allowAllUnixSockets", "allowLocalBinding"):
+        if net.get(k):
+            problems.append(f"sandbox.network.{k} must be unset")
+    fs = box.get("filesystem") or {}
+    if isinstance(fs, dict) and fs.get("allowWrite"):
+        problems.append("sandbox.filesystem.allowWrite must be unset")
+    if box.get("excludedCommands"):
+        problems.append("sandbox.excludedCommands must be unset: those run outside the sandbox")
+    perms = conf.get("permissions") or {}
+    if isinstance(perms, dict) and (perms.get("additionalDirectories") or perms.get("defaultMode") == "bypassPermissions"):
+        problems.append("permissions may not add directories or bypass permissions")
+    return [f"{where} settings {files[0]}: {p}" for p in problems]
+
+
 def order_command_problems(where, cmd):
     """Why this order command does not block risky tools, as a list (empty = it does)."""
     if not isinstance(cmd, list) or not cmd or not all(isinstance(p, (str, list)) for p in cmd):
@@ -253,7 +314,7 @@ def order_command_problems(where, cmd):
         missing = [d for d in ORDER_DENY_CLAUDE if d not in denied]
         if missing:
             return [f"{where} must deny these tools with --disallowedTools: " + ", ".join(missing or ORDER_DENY_CLAUDE)]
-        return []
+        return claude_sandbox_problems(where, flat)
     if prog == "codex":
         sandbox = []
         for i, p in enumerate(flat):
@@ -1962,6 +2023,11 @@ class Agent:
             # Checked again here: an order closed, expired or stopped while this waited is gone.
             found = [self.work_order_for(m, now) for m in batch]
             order = found[-1] if all(found) else None
+            problems = order_command_problems("commands.order", (self.conf.get("commands") or {}).get(ORDER))
+            if order is not None and problems:
+                # The settings file may have changed since start-up: check it again every turn.
+                log(self.name, "order command no longer safe, turn runs read-only: " + "; ".join(problems))
+                order = None
             if order is None:
                 mode = READONLY
             else:
