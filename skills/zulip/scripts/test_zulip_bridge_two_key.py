@@ -500,6 +500,27 @@ class GemmyCodeRound2(unittest.TestCase):
                          + zb.order_folders({}, "x", {}))
 
 
+class GemmyCodeRound3(unittest.TestCase):
+    def test_order_folders_resolve_symlinks(self):
+        import tempfile, shutil
+        t = tempfile.mkdtemp(prefix="of3-"); self.addCleanup(shutil.rmtree, t, True)
+        real = os.path.join(t, "secrets"); os.makedirs(real)
+        open(os.path.join(real, "bot.rc"), "w").close()
+        os.makedirs(os.path.join(t, "cfg")); os.symlink(os.path.join(real, "bot.rc"), os.path.join(t, "cfg", "bot.rc"))
+        os.makedirs(os.path.join(t, "wd")); os.symlink(os.path.join(t, "wd"), os.path.join(t, "wdlink"))
+        agents = {"a": {"zuliprc": os.path.join(t, "cfg", "bot.rc")}, "b": {"order_workdir": os.path.join(t, "wdlink")}}
+        got = zb.order_folders(agents, "a")
+        self.assertIn(os.path.realpath(real), got)
+        self.assertIn(os.path.realpath(os.path.join(t, "wd")), got)
+
+    def test_an_older_list_shaped_decline_still_counts(self):
+        st = agent().state
+        st.data.setdefault("declines", {})["7"] = ["owner"]
+        self.assertEqual(st.declines(7), {"owner"})
+        st.note_decline(9, "key", now=1000)
+        self.assertEqual(st.declines(7), {"owner"})
+
+
 class Config(unittest.TestCase):
     def cfg(self, **tk):
         base = {"owner_user_id": OWNER, "hive_families": FAMILIES,

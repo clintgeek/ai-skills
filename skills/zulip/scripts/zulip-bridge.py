@@ -346,11 +346,13 @@ def order_folders(agents, name, cfg=None):
     for other, a in (agents or {}).items():
         if not isinstance(a, dict):
             continue
-        out.append(a.get("workdir") or "~")
-        if other != name and a.get("order_workdir"):
-            out.append(a["order_workdir"])
+        real = lambda p: os.path.realpath(os.path.expanduser(p))     # noqa: E731
+        out.append(real(a.get("workdir") or "~"))
+        if other != name and isinstance(a.get("order_workdir"), str) and a["order_workdir"]:
+            out.append(real(a["order_workdir"]))
         if isinstance(a.get("zuliprc"), str) and a["zuliprc"]:
-            out.append(os.path.dirname(os.path.abspath(os.path.expanduser(a["zuliprc"]))))
+            # A zuliprc in / gives /, which overlaps every folder: refused loudly, never skipped.
+            out.append(os.path.dirname(real(a["zuliprc"])))
     tool = ((cfg or {}).get("pod") or {}).get("tool")
     if isinstance(tool, str) and os.sep in tool:
         here = os.path.dirname(os.path.realpath(os.path.expanduser(tool)))
@@ -1706,10 +1708,13 @@ class State:
         now = time.time() if now is None else now
         with self.lock:
             d = self.data.setdefault("declines", {})
+            for k, v in list(d.items()):
+                if isinstance(v, list):            # the older shape: kept, and its clock starts now
+                    d[k] = {"kinds": sorted(set(v)), "at": now}
             rec = d.get(str(proposal_id))
             if not isinstance(rec, dict):
                 rec = {"kinds": [], "at": now}
-            kinds = set(rec["kinds"]) | {who}
+            kinds = set(rec.get("kinds") or []) | {who}
             d[str(proposal_id)] = {"kinds": sorted(kinds), "at": rec.get("at", now)}
             for old in [k for k, v in d.items() if not isinstance(v, dict) or now - v.get("at", 0) > keep_for]:
                 del d[old]
@@ -1718,7 +1723,9 @@ class State:
     def declines(self, proposal_id):
         with self.lock:
             rec = self.data.get("declines", {}).get(str(proposal_id))
-            return set(rec.get("kinds", [])) if isinstance(rec, dict) else set()
+            if isinstance(rec, dict):
+                return set(rec.get("kinds") or [])
+            return set(rec) if isinstance(rec, list) else set()
 
     def consume_approval(self, name, proposal_id, now, keep=500):
         """Mark a proposal as used, atomically and BEFORE its yolo turn starts,
@@ -2306,7 +2313,8 @@ class Agent:
                 why = "the proposal or approval is gone"
             elif any(m.get(k) for m in (prop, appr) for k in ("last_edit_timestamp", "last_moved_timestamp")):
                 why = "the proposal or approval was edited or moved since it was checked"
-            elif two_key_hash(prop) != two_key_hash(order["proposal"]) or not self._two_key_place(prop):
+            elif (two_key_hash(prop) != two_key_hash(order["proposal"]) or not self._two_key_place(prop)
+                  or not self._two_key_place(appr)):
                 why = "the proposal is not what was approved any more"
         if why is None:
             why = self._two_key_time_problem(order["proposal"], order["approval"], now)
