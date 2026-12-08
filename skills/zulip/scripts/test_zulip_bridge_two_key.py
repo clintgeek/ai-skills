@@ -513,6 +513,22 @@ class GemmyCodeRound3(unittest.TestCase):
         self.assertIn(os.path.realpath(real), got)
         self.assertIn(os.path.realpath(os.path.join(t, "wd")), got)
 
+    def test_a_symlinked_zuliprc_protects_both_folders(self):
+        import tempfile, shutil
+        t = tempfile.mkdtemp(prefix="of4-"); self.addCleanup(shutil.rmtree, t, True)
+        os.makedirs(os.path.join(t, "secrets")); open(os.path.join(t, "secrets", "bot.rc"), "w").close()
+        os.makedirs(os.path.join(t, "work")); os.symlink(os.path.join(t, "secrets", "bot.rc"), os.path.join(t, "work", "z.rc"))
+        got = zb.order_folders({"a": {"zuliprc": os.path.join(t, "work", "z.rc"), "workdir": 5}}, "a")
+        self.assertIn(os.path.realpath(os.path.join(t, "work")), got)
+        self.assertIn(os.path.realpath(os.path.join(t, "secrets")), got)
+        self.assertIn(os.path.realpath(os.path.expanduser("~")), got)          # a bad workdir reads as home
+
+    def test_a_stale_decline_heard_again_is_kept(self):
+        st = agent().state
+        st.note_decline(7, "owner", now=1000)
+        st.note_decline(7, "owner", now=1000 + zb.DECLINE_KEEP + 5)
+        self.assertEqual(st.declines(7), {"owner"})
+
     def test_an_older_list_shaped_decline_still_counts(self):
         st = agent().state
         st.data.setdefault("declines", {})["7"] = ["owner"]

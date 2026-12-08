@@ -342,17 +342,22 @@ def order_folders(agents, name, cfg=None):
     """Every folder in the config that agent `name`'s order_workdir must stay clear of:
     every agent's workdir (default home: give each agent its own), every other agent's
     order_workdir, every zuliprc's folder, and the pod tool's repository."""
+    def real(p):
+        return os.path.realpath(os.path.expanduser(p))
     out = []
     for other, a in (agents or {}).items():
         if not isinstance(a, dict):
             continue
-        real = lambda p: os.path.realpath(os.path.expanduser(p))     # noqa: E731
-        out.append(real(a.get("workdir") or "~"))
+        wd = a.get("workdir")
+        out.append(real(wd if isinstance(wd, str) and wd else "~"))
         if other != name and isinstance(a.get("order_workdir"), str) and a["order_workdir"]:
             out.append(real(a["order_workdir"]))
         if isinstance(a.get("zuliprc"), str) and a["zuliprc"]:
-            # A zuliprc in / gives /, which overlaps every folder: refused loudly, never skipped.
-            out.append(os.path.dirname(real(a["zuliprc"])))
+            # Both the folder named and, if it is a symlink, its target's. A zuliprc in / gives /,
+            # which overlaps every folder: refused loudly, never skipped.
+            zp = os.path.expanduser(a["zuliprc"])
+            out.append(real(os.path.dirname(os.path.abspath(zp))))
+            out.append(os.path.dirname(os.path.realpath(zp)))
     tool = ((cfg or {}).get("pod") or {}).get("tool")
     if isinstance(tool, str) and os.sep in tool:
         here = os.path.dirname(os.path.realpath(os.path.expanduser(tool)))
@@ -1715,8 +1720,9 @@ class State:
             if not isinstance(rec, dict):
                 rec = {"kinds": [], "at": now}
             kinds = set(rec.get("kinds") or []) | {who}
-            d[str(proposal_id)] = {"kinds": sorted(kinds), "at": rec.get("at", now)}
-            for old in [k for k, v in d.items() if not isinstance(v, dict) or now - v.get("at", 0) > keep_for]:
+            d[str(proposal_id)] = {"kinds": sorted(kinds), "at": now}      # heard again: its clock restarts
+            for old in [k for k, v in d.items() if not isinstance(v, dict)
+                        or not isinstance(v.get("at"), (int, float)) or now - v["at"] > keep_for]:
                 del d[old]
             self._save()
 
