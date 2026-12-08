@@ -429,7 +429,9 @@ def order_command_problems(where, cmd, workdir=None):
 
 REPLY_WAKE_WINDOW = 2 * 3600   # a teammate's reply wakes the agent that asked it for this long
 # The bridge's own notices (an ack, a queue note, a failure, a limit, stop/resume) are not replies.
-_BRIDGE_NOTICE = re.compile(r"^[^\n:]{1,60}: (on it\.|queued behind |that turn failed|I have reached my limit|stopped\.|resumed\.)")
+_BRIDGE_NOTICE = re.compile(r"^[^\n:]{1,60}: (on it\.|on it \(\d+ min so far\)\.|queued behind |that turn failed|"
+                            r"I have reached my limit|stopped\.|resumed\.|\(the turn finished without a reply\)|"
+                            r"I was offline and missed)")
 
 
 def names_addressed(text, names):
@@ -1242,6 +1244,7 @@ def validate_config(cfg):
     problems += validate_standing_orders(cfg)
     problems += validate_usage(cfg)
     problems += validate_status(cfg)
+    problems += validate_teammate_ids(cfg)
     problems += validate_pod(cfg)
     problems += validate_two_key_tier(cfg)
     return problems
@@ -1361,6 +1364,16 @@ def read_status_token(path):
     if len(token) < STATUS_TOKEN_MIN or any(c.isspace() for c in token):
         return None, f"status.token_file must hold one token of at least {STATUS_TOKEN_MIN} characters, without spaces"
     return token, None
+
+
+def validate_teammate_ids(cfg):
+    """teammate_ids: {agent name or callsign: that agent's numeric Zulip user id}. A reply
+    wakes the agent that asked only when the reply's sender id is the one asked."""
+    ids = cfg.get("teammate_ids", {})
+    ok = lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0
+    if not isinstance(ids, dict) or not all(isinstance(k, str) and k.strip() and ok(v) for k, v in ids.items()):
+        return ["teammate_ids must map agent names to numeric Zulip user ids"]
+    return []
 
 
 def validate_status(cfg):
@@ -1909,8 +1922,10 @@ class State:
 class Agent:
     def __init__(self, name, conf, owner_user_id, state, zulip=None, runner=None, clock=time.time, hive_names=(),
                  delegators=(), usage_where=None, track_waits=False, pod=None, order_others=None,
-                 two_key=None, families=None):
+                 two_key=None, families=None, teammate_ids=None):
         self.name = name
+        self.teammate_ids = {str(k).strip().lower(): v for k, v in (teammate_ids or {}).items()
+                             if isinstance(v, int) and not isinstance(v, bool)}
         self.conf = conf
         self.review_times = []
         tk = two_key if isinstance(two_key, dict) else {}
@@ -2124,8 +2139,6 @@ class Agent:
                 self.handled.popitem(last=False)
         self.state.saw(self.name, mid)
         verdict = classify(msg, self.info, self.owner)
-        if verdict is None:
-            verdict = self._reply_to_ask(msg)
         if verdict and verdict["action"] == "hive":
             self._hive(verdict["verb"], msg)
             return verdict
@@ -2141,6 +2154,10 @@ class Agent:
         if self._two_key_place(msg) and (parse_proposal(msg.get("content")) or parse_approve(msg.get("content"))
                                          or parse_decline(msg.get("content")) is not None):
             return None     # a proposal naming this agent is not a request to it: it waits for approval
+        answered = self._take_answer(msg)     # any real message from an asked teammate settles the question
+        if verdict is None and answered:
+            log(self.name, f"#{msg.get('id')} answers this agent's question; waking")
+            verdict = {"action": "turn", "mode": READONLY, "from_owner": False}
         if not verdict:
             return None
         now = self.clock()
@@ -2218,28 +2235,30 @@ class Agent:
                 return WORKING, order
         return None
 
-    def _reply_to_ask(self, msg):
-        """A teammate answering this agent's question in the same topic wakes it once,
-        though the answer does not name it: a reviewer's verdict must not wait for the
-        owner to pass it on. Only a delegator's channel message, not a bridge notice, from
-        a teammate this agent's own reply addressed in that topic within REPLY_WAKE_WINDOW.
-        The turn is a teammate's turn like any other (read-only, or an order turn)."""
+    def _take_answer(self, msg):
+        """True, once, when this message is a teammate's answer to a question this agent's
+        own reply asked them in the same topic: a delegator's channel message, not a bridge
+        notice, from the user id the question addressed (teammate_ids), within
+        REPLY_WAKE_WINDOW. Any such message settles the question, whether or not it also
+        names this agent, so it cannot wake the agent later. The caller makes it a
+        teammate's turn like any other (read-only, or an order turn)."""
         if msg.get("type") != "stream" or msg.get("sender_id") not in self.info["delegators"]:
-            return None
+            return False
         if msg.get("sender_id") == self.info.get("user_id") or _BRIDGE_NOTICE.match(msg.get("content") or ""):
-            return None
+            return False
         key = conversation_key(msg)
-        asked = self.asked.get(key) or {}
         now = self.clock()
-        sender = set(re.findall(r"[a-z0-9_-]+", str(msg.get("sender_full_name") or "").lower()))
-        for n, at in list(asked.items()):
-            if now - at > REPLY_WAKE_WINDOW:
-                asked.pop(n, None)
-            elif n in sender:
-                asked.pop(n, None)    # once per question
-                log(self.name, f"#{msg.get('id')} answers this agent's question to {n}; waking")
-                return {"action": "turn", "mode": READONLY, "from_owner": False}
-        return None
+        with self.wake:
+            asked = self.asked.get(key)
+            if not asked:
+                return False
+            for uid, at in list(asked.items()):
+                if now - at > REPLY_WAKE_WINDOW:
+                    del asked[uid]
+            at = asked.pop(msg.get("sender_id"), None)
+            if not asked:
+                self.asked.pop(key, None)
+        return at is not None
 
     def _post_review(self, where, order, action):
         """Post the review's verdict as its own message. An approval names the hash of the
@@ -2454,6 +2473,7 @@ class Agent:
             self.state.void_approvals(self.name)
             with self.wake:
                 self.pending.clear()
+                self.asked.clear()     # questions asked before a stop wake nobody after it
             self.kill_child()
             self._post(msg, f"{self.display}: stopped. I will not start a turn until the owner says `hive resume`.")
             self._attend_event("paused")
@@ -2673,8 +2693,12 @@ class Agent:
         posted = self._post(last, text)
         if posted and key[0] == "stream":
             now = self.clock()
-            for n in names_addressed(text, self.info.get("other_names") or ()):
-                self.asked[key][n] = now
+            ids = {self.teammate_ids[n] for n in names_addressed(text, self.teammate_ids)
+                   if self.teammate_ids[n] != self.info.get("user_id")}
+            if ids:
+                with self.wake:
+                    for uid in ids:
+                        self.asked[key][uid] = now
         if action in ("approve", "decline") and (order or {}).get("two_key_review"):
             self._post_review(last, order, action)
         if wait and isinstance(posted, int) and not isinstance(posted, bool):
@@ -3182,7 +3206,7 @@ def main():
                     delegators=cfg.get("delegators", []), usage_where=cfg.get("usage"),
                     track_waits=cfg.get("status") is not None, pod=pod,
                     order_others=order_folders(cfg["agents"], n, cfg), two_key=cfg.get("two_key"),
-                    families=cfg.get("hive_families")) for n in names]
+                    families=cfg.get("hive_families"), teammate_ids=cfg.get("teammate_ids")) for n in names]
     if pod is not None:
         pod.attend({"event": "start", "agents": [a.pod_member for a in agents if a.pod_member]})
 

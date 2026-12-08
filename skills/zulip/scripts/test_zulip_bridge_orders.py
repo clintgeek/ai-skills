@@ -396,10 +396,14 @@ class OwnerOrderPrompt(unittest.TestCase):
 
 
 class ReplyWake(unittest.TestCase):
-    """A teammate's answer to this agent's question wakes it, once, without naming it."""
+    """A teammate's answer to this agent's question wakes it, once, without naming it.
+    Who answered is decided by numeric user id (teammate_ids), never by display name."""
+    IDS = {"manager": MANAGER, "alpha": 61, "alpha prime": 62}
 
     def setup(self, reply="Manager: please review the branch"):
         a = make_agent()
+        a.teammate_ids = dict(self.IDS)
+        a.info["delegators"] |= {61, 62}
         replies = [reply]
 
         def runner(mode, prompt, key):
@@ -412,7 +416,7 @@ class ReplyWake(unittest.TestCase):
         a.calls.clear()
         return a
 
-    def answer(self, a, text="SHIP. Two nits.", mid=10, sender=MANAGER, topic="t", name="Bot Manager"):
+    def answer(self, a, text="SHIP. Two nits.", mid=10, sender=MANAGER, topic="t", name="Server Manager"):
         m = msg(mid, sender, text, topic=topic)
         m["sender_full_name"] = name
         a.handle(m); drain(a)
@@ -423,22 +427,50 @@ class ReplyWake(unittest.TestCase):
         self.assertEqual(len(self.answer(a)), 1)
         self.assertEqual(len(self.answer(a, "and another thing", mid=11)), 1)   # only once
 
-    def test_the_bridge_ack_does_not_count(self):
+    def test_bridge_notices_do_not_count(self):
         a = self.setup()
-        self.assertEqual(self.answer(a, "Manager: on it."), [])
-        self.assertEqual(len(self.answer(a, "SHIP", mid=11)), 1)
+        for i, t in enumerate(["Manager: on it.", "Manager: on it (3 min so far).",
+                               "Manager: (the turn finished without a reply)",
+                               "Manager: that turn failed. Nothing was posted from it"]):
+            self.assertEqual(self.answer(a, t, mid=20 + i), [])
+        self.assertEqual(len(self.answer(a, "SHIP", mid=30)), 1)
 
     def test_no_question_asked_means_no_wake(self):
-        a = self.setup(reply="done, nobody asked")
-        self.assertEqual(self.answer(a), [])
+        self.assertEqual(self.answer(self.setup(reply="done, nobody asked")), [])
 
-    def test_another_topic_or_sender_or_too_late_does_not_wake(self):
+    def test_another_topic_sender_or_too_late_does_not_wake(self):
         a = self.setup()
         self.assertEqual(self.answer(a, topic="elsewhere"), [])
-        self.assertEqual(self.answer(a, mid=11, sender=OTHER_BOT, name="Bot Manager"), [])
-        self.assertEqual(self.answer(a, mid=12, name="Some Alpha"), [])
+        self.assertEqual(self.answer(a, mid=11, sender=OTHER_BOT, name="Server Manager"), [])  # not a delegator
+        self.assertEqual(self.answer(a, mid=12, sender=61, name="Server Manager"), [])         # same name, other id
         a.test_clock.t += zb.REPLY_WAKE_WINDOW + 1
         self.assertEqual(self.answer(a, mid=13), [])
+
+    def test_matching_is_by_id_not_display_name_words(self):
+        a = self.setup(reply="Alpha: can you check this?")
+        self.assertEqual(self.answer(a, mid=11, sender=62, name="Alpha Prime"), [])
+        self.assertEqual(len(self.answer(a, mid=12, sender=61, name="Server Alpha")), 1)
+        b = self.setup(reply="Alpha Prime: can you check this?")
+        self.assertEqual(len(self.answer(b, mid=11, sender=62, name="Alpha Prime")), 1)
+
+    def test_a_stop_forgets_the_question(self):
+        a = self.setup()
+        a.handle(msg(5, OWNER, "hive stop")); drain(a)
+        a.handle(msg(6, OWNER, "hive resume")); drain(a)
+        a.calls.clear()
+        self.assertEqual(self.answer(a, mid=11), [])
+
+    def test_a_direct_reply_settles_the_question(self):
+        a = self.setup()
+        self.assertEqual(len(self.answer(a, "Qwen: SHIP", mid=11)), 1)        # named: a turn anyway
+        self.assertEqual(len(self.answer(a, "Alpha: unrelated", mid=12)), 1)  # no second wake
+
+    def test_the_setting_is_checked(self):
+        cfg = {"owner_user_id": 8, "teammate_ids": {"gemmy": "nine"},
+               "agents": {"s": {"zuliprc": "x", "callsigns": ["S"], "commands": {"working": ["c"], "readonly": ["c"]}}}}
+        self.assertTrue(any("teammate_ids" in p for p in zb.validate_config(cfg)))
+        cfg["teammate_ids"] = {"gemmy": 9}
+        self.assertFalse(any("teammate_ids" in p for p in zb.validate_config(cfg)))
 
 
 class OrderWorkdirRules(unittest.TestCase):
