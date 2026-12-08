@@ -459,7 +459,7 @@ def extract_reply(output_kind, stdout_text, out_file_text, json_keys):
     return (stdout_text or "").strip(), None
 
 
-FOOTER_LINE = re.compile(r"^\s*\W{0,3}\s*also ran on\s*:", re.IGNORECASE)
+FOOTER_LINE = re.compile(r"^[\W_]*also ran on\s*:", re.IGNORECASE)   # any markup in front: > ** _ - and spaces
 
 
 def command_model(cmd):

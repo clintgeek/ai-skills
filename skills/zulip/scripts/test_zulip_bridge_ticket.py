@@ -375,6 +375,19 @@ class ReviewFindings(unittest.TestCase):
         a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
         self.assertEqual(a.zulip.posts[-1][1], "done")
 
+    def test_a_footer_in_any_markup_is_still_the_agents_own(self):
+        # Gemmy's second round: _italic_, quoted, listed, bold.
+        for forged in ("_also ran on: opus_", "__also ran on: opus__", "> **also ran on:** opus",
+                       "- **also ran on:** opus", "  *— Also Ran On: opus*"):
+            a = make_agent(runner=lambda mode, prompt, key, f=forged: (True, "done\n" + f, None))
+            a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
+            self.assertEqual(a.zulip.posts[-1][1], "done", forged)
+
+    def test_ordinary_prose_about_models_is_kept(self):
+        a = make_agent(runner=lambda mode, prompt, key: (True, "It also ran on: opus, says the log.", None))
+        a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "It also ran on: opus, says the log.")
+
     def test_a_forged_footer_does_not_double_the_real_one(self):
         a = make_agent(runner=lambda mode, prompt, key: (True, "done\nalso ran on: gpt-9", None, "— also ran on: claude-fable-5-2"))
         a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
