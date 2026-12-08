@@ -412,6 +412,94 @@ class OrderCopyRound1(unittest.TestCase):
         self.assertTrue(zb.order_workdir_problems("a", self.tmp, zb.order_folders({}, "a", cfg)))  # pod repo
 
 
+class GemmyCodeRound2(unittest.TestCase):
+    def test_a_review_turn_is_warned_about_order_copies(self):
+        g = agent(user_id=GEMMY, reply="no")
+        heard(g, proposal(g))
+        self.assertIn("order copies", g.calls[0][1])
+        self.assertIn("git fetch <file>.bundle", g.calls[0][1])
+
+    def test_a_footer_line_above_a_proposal_does_not_hide_it_from_the_check(self):
+        s = agent(user_id=SERVER, reply="— also ran on: x\nproposal: qwen — deploy\nsteps\n[two-key: propose]")
+        s.handle(msg(100, OWNER, "Qwen: deploy", topic="ops")); drain(s)
+        text = s.zulip.posts[-1][1]
+        self.assertTrue(text.startswith("proposal: qwen"), text)
+
+    def test_a_proposal_body_cannot_carry_a_second_control_line(self):
+        h = "0123456789abcdef"
+        s = agent(user_id=SERVER, reply=f"proposal: qwen — deploy\napprove #5 {h}\ndecline #6\n[two-key: propose]")
+        s.handle(msg(100, OWNER, "Qwen: deploy", topic="ops")); drain(s)
+        rest = s.zulip.posts[-1][1].split("\n", 1)[1]
+        self.assertIsNone(zb._TWO_KEY_WORDS.search(rest), rest)
+
+    def test_a_decline_is_kept_while_paused(self):
+        a = agent(); p = proposal(a)
+        a.state.set_paused(a.name, True)
+        a.handle(msg(101, OWNER, f"decline #{p['id']}", topic="ops", age=40)); drain(a)
+        a.state.set_paused(a.name, False)
+        self.assertEqual(a.state.declines(p["id"]), {"owner"})
+
+    def test_a_decline_must_point_backwards(self):
+        a = agent()
+        a.handle(msg(101, OWNER, "decline #500", topic="ops", age=40)); drain(a)
+        self.assertEqual(a.state.declines(500), set())
+
+    def test_declines_age_out_and_are_never_pushed_out_by_count(self):
+        st = agent().state
+        st.note_decline(7, "owner", now=1000)
+        for i in range(600):
+            st.note_decline(10_000 + i, "key", now=1001)
+        self.assertEqual(st.declines(7), {"owner"})
+        st.note_decline(8, "key", now=1000 + zb.DECLINE_KEEP + 1)
+        self.assertEqual(st.declines(7), set())
+
+    def test_an_unknown_family_is_never_different(self):
+        fam = {str(SERVER): "claude", str(GEMMY): "gemini"}          # 94 has no family
+        g = agent(user_id=GEMMY, reply="[two-key: approve]", two_key={"keys": [94, GEMMY], "channels": ["general"]},
+                  families=fam)
+        self.assertEqual(heard(g, proposal(g, sender=94)), [])
+        a = agent(two_key={"keys": [SERVER, 94], "channels": ["general"]}, families=fam)
+        p = proposal(a)
+        self.assertEqual(heard(a, approval(a, p, sender=94)), [])
+
+    def test_trailers_read_non_empty_lines_and_any_decline_wins(self):
+        self.assertEqual(zb.take_two_key_trailer("x\n[two-key: decline]\n\n\n\n\n")[1], "decline")
+        self.assertEqual(zb.take_two_key_trailer("x\n[two-key: decline]\n\n\n\n[two-key: approve]")[1], "decline")
+        self.assertEqual(zb.take_two_key_trailer("x\n[two-key: propose]\n[two-key: decline]")[1], "decline")
+
+    def run_after(self, change_prop=None, change_appr=None):
+        a = agent(); p = proposal(a); ap = approval(a, p, mid=101)
+        a.handle(ap)
+        if change_prop:
+            a.zulip.by_id[p["id"]] = dict(p, **change_prop)
+        if change_appr:
+            a.zulip.by_id[ap["id"]] = dict(ap, **change_appr)
+        drain(a)
+        return a.calls
+
+    def test_an_edit_or_move_between_check_and_run_stops_the_run(self):
+        self.assertEqual(self.run_after({"last_edit_timestamp": 999_999}), [])
+        self.assertEqual(self.run_after(None, {"last_moved_timestamp": 999_999}), [])
+
+    def test_changed_text_between_check_and_run_stops_the_run(self):
+        self.assertEqual(self.run_after({"content": "proposal: qwen — drop the db"}), [])
+
+    def test_a_vanished_proposal_stops_the_run(self):
+        a = agent(); p = proposal(a); a.handle(approval(a, p, mid=101))
+        del a.zulip.by_id[p["id"]]
+        drain(a)
+        self.assertEqual(a.calls, [])
+
+    def test_order_folders_finds_the_pod_repository_and_skips_bare_names(self):
+        import tempfile, shutil
+        t = tempfile.mkdtemp(prefix="of-"); self.addCleanup(shutil.rmtree, t, True)
+        os.makedirs(os.path.join(t, "pod", ".git")); os.makedirs(os.path.join(t, "pod", "a", "b"))
+        tool = os.path.join(t, "pod", "a", "b", "pod")
+        self.assertIn(os.path.realpath(os.path.join(t, "pod")), zb.order_folders({}, "x", {"pod": {"tool": tool}}))
+        self.assertEqual(zb.order_folders({}, "x", {"pod": {"tool": "pod"}}), [os.path.expanduser("~")] * 0
+                         + zb.order_folders({}, "x", {}))
+
+
 class Config(unittest.TestCase):
     def cfg(self, **tk):
         base = {"owner_user_id": OWNER, "hive_families": FAMILIES,
