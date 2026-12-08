@@ -388,12 +388,27 @@ class GemmyRound2(unittest.TestCase):
         self.assertTrue(ok("o", ["codex", "-s", "workspace-write", "-s=danger-full-access"]))
         # A later value the bypass scan does not know must still be refused.
         self.assertTrue(ok("o", ["codex", "--sandbox", "workspace-write", "--sandbox=something-else"]))
+        self.assertTrue(ok("o", ["codex", "--sandbox", "workspace-write", "-ssomething-else"]))
+        self.assertEqual(ok("o", ["codex", "-sread-only"]), [])
 
     def test_claude_disallowed_tools_once_and_in_either_form(self):
         ok = zb.order_command_problems
         self.assertEqual(ok("o", ["claude", "--disallowedTools=" + ",".join(zb.ORDER_DENY_CLAUDE)]), [])
         twice = ["claude", "--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowedTools", "Bash(x:*)"]
         self.assertTrue(any("once" in p for p in ok("o", twice)))
+        alias = ["claude", "--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowed-tools=Bash(x:*)"]
+        self.assertTrue(any("once" in p for p in ok("o", alias)))
+
+    def test_board_names_ignore_case(self):
+        class Pod:
+            def board(self):
+                return "# Board\n"
+        a = agent()
+        open_order(a, text="work order: qwen — parser", age=60)
+        a.handle(msg(70, OWNER, "hive stop")); drain(a)
+        z = BoardZulip()
+        zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0, names={"Qwen": "qwen"}).tick()
+        self.assertNotIn("Open work orders", z.posts[0][2])
 
 
 class OrderEnvironment(unittest.TestCase):

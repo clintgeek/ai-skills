@@ -236,7 +236,8 @@ def order_command_problems(where, cmd):
     if prog == "claude":
         # The entries must be the arguments of --disallowedTools itself (up to the next
         # option), not text somewhere else on the line, such as under --allowedTools.
-        at = [i for i, p in enumerate(flat) if str(p) == "--disallowedTools" or str(p).startswith("--disallowedTools=")]
+        flag = ("--disallowedTools", "--disallowed-tools")
+        at = [i for i, p in enumerate(flat) if str(p) in flag or str(p).startswith(tuple(f + "=" for f in flag))]
         if len(at) > 1:
             return [f"{where} must give --disallowedTools once: a second one may replace the first"]
         denied = []
@@ -261,6 +262,8 @@ def order_command_problems(where, cmd):
                 sandbox.append(str(flat[i + 1]) if i + 1 < len(flat) else "")
             elif p.startswith(("--sandbox=", "-s=")):
                 sandbox.append(p.split("=", 1)[1])
+            elif p.startswith("-s") and not p.startswith("--"):
+                sandbox.append(p[2:])   # attached short value: -sread-only
         if not sandbox or any(x not in ("workspace-write", "read-only") for x in sandbox):
             return [f"{where} must run codex in the workspace-write (or read-only) sandbox"]
         return []
@@ -1185,7 +1188,7 @@ class Board:
     def __init__(self, pod, zulip, state, channel, topic, every=BOARD_EVERY, sleep=time.sleep, clock=time.time,
                  names=None):
         self.pod, self.zulip, self.state = pod, zulip, state
-        self.names = dict(names or {})   # lower-cased name or callsign -> this bridge's agent name
+        self.names = {str(k).lower(): v for k, v in (names or {}).items()}   # lower-cased name or callsign -> this bridge's agent name
         self.channel, self.topic, self.every, self.sleep, self.clock = channel, topic, every, sleep, clock
 
     def orders(self):
@@ -1198,7 +1201,7 @@ class Board:
                 return False
             # Dead once every agent it names was stopped after it opened. An agent on
             # another bridge cannot be judged from here, so it keeps the order shown.
-            named = r.get("agents") or ()
+            named = [str(a).lower() for a in r.get("agents") or ()]
             if not named or any(a not in self.names for a in named):
                 return True
             return not all(self.state.stopped_at(self.names[a]) >= r.get("opened_at", 0) for a in named)
@@ -2624,12 +2627,12 @@ def main():
     board_conf = (cfg.get("pod") or {}).get("board")
     poster = next((a for a in agents if board_conf and a.name == board_conf.get("as")), None)
     if poster is not None:
-        names = {}
+        board_names = {}
         for a in agents:
             for n in [a.name] + list(a.callsigns):
-                names[n.lower()] = a.name
+                board_names[n.lower()] = a.name
         board = Board(pod, poster.zulip, state, board_conf["channel"], board_conf["topic"],
-                      every=board_conf.get("every", BOARD_EVERY), names=names)
+                      every=board_conf.get("every", BOARD_EVERY), names=board_names)
         threading.Thread(target=board.forever, name="board", daemon=True).start()
     log("zulip-bridge running:", ", ".join(names))
     while True:
