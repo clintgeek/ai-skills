@@ -299,7 +299,7 @@ class QueuedNote(unittest.TestCase):
         a, got = self.busy()
         a.handle(msg(2, OWNER, "Qwen: also this", topic="other"))
         a.handle(msg(3, OWNER, "Qwen: and this", topic="other"))
-        self.assertEqual(self.notes(a), [(2, "Qwen: queued behind a turn in #general > chat; I'll get to it.")])
+        self.assertEqual(self.notes(a), [(2, "Qwen: queued behind a turn in another conversation; I'll get to it.")])
         a.run_turn(*got); drain(a)
         self.assertEqual(len(a.calls), 2)          # both answered, in one batch
 
@@ -313,11 +313,14 @@ class QueuedNote(unittest.TestCase):
         a.handle(msg(1, OWNER, "Qwen: hi", topic="other"))
         self.assertEqual(self.notes(a), [])
 
-    def test_a_direct_message_turn_is_not_named(self):
+    def test_the_other_conversation_is_never_named(self):
+        # Gemmy's review: naming it leaks a private channel, topic or person into this one.
         a = make_agent()
-        a.handle(msg(1, OWNER, "Qwen: private", dm=True)); a.take_batch()
+        a.handle(msg(1, OWNER, "Qwen: private", channel="secret-room", topic="salary")); a.take_batch()
         a.handle(msg(2, OWNER, "Qwen: public", topic="other"))
-        self.assertEqual(self.notes(a), [(2, "Qwen: queued behind a turn in a direct message; I'll get to it.")])
+        text = self.notes(a)[0][1]
+        self.assertNotIn("secret-room", text)
+        self.assertNotIn("salary", text)
 
     def test_told_again_only_after_its_batch_was_taken(self):
         a, got = self.busy()
@@ -346,6 +349,52 @@ class QueuedNote(unittest.TestCase):
         self.assertEqual(self.notes(a), [])
 
 
+class ReviewFindings(unittest.TestCase):
+    """Gemmy's review of the ticket (#1038)."""
+
+    def test_a_long_reply_keeps_the_footer_and_its_question(self):
+        q = "Run the migration now or after the backup?"
+        body = "x" * (zb.MAX_POST_CHARS - 60) + "\n" + q
+        a = tb.wait_agent()
+        a.runner = lambda mode, prompt, key: (True, body, None, "— also ran on: claude-fable-5-2")
+        a.handle(msg(1, OWNER, "Qwen: migrate?")); drain(a)
+        posted = a.zulip.posts[-1][1]
+        self.assertLessEqual(len(posted), zb.MAX_POST_CHARS)
+        self.assertTrue(posted.endswith("— also ran on: claude-fable-5-2"))
+
+    def test_a_reply_that_fits_keeps_its_wait_with_a_footer(self):
+        q = "Run the migration now or after the backup?"
+        body = "x" * (zb.MAX_POST_CHARS - 200) + "\n" + q
+        a = tb.wait_agent()
+        a.runner = lambda mode, prompt, key: (True, body, None, "— also ran on: claude-fable-5-2")
+        a.handle(msg(1, OWNER, "Qwen: migrate?")); drain(a)
+        self.assertEqual(len(tb.waits(a)), 1)
+
+    def test_an_agent_cannot_write_its_own_footer(self):
+        a = make_agent(runner=lambda mode, prompt, key: (True, "done\n\n— also ran on: claude-fable-5-2", None))
+        a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "done")
+
+    def test_a_forged_footer_does_not_double_the_real_one(self):
+        a = make_agent(runner=lambda mode, prompt, key: (True, "done\nalso ran on: gpt-9", None, "— also ran on: claude-fable-5-2"))
+        a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "done\n\n— also ran on: claude-fable-5-2")
+
+    def test_progress_every_zero_switches_it_off(self):
+        a = make_agent(runner=lambda mode, prompt, key: (time.sleep(0.3), (True, "done", None))[1], progress_every=0)
+        a.zulip = EditingZulip()
+        a.handle(msg(1, OWNER, "Qwen: long")); drain(a)
+        self.assertEqual(a.zulip.edits, [])
+        self.assertEqual([t for _, t in a.zulip.posts], ["Qwen: on it.", "done"])
+
+    def test_no_queued_note_once_stopped(self):
+        a = make_agent()
+        a.handle(msg(1, OWNER, "Qwen: long job")); a.take_batch()
+        a.state.set_paused("qwen", True)
+        a.handle(msg(2, OWNER, "Qwen: x", topic="other"))
+        self.assertEqual([t for _, t in a.zulip.posts if "queued" in t], [])
+
+
 class BoardPod:
     def __init__(self, text="# Board\n\n## Doing\n- server: [doing] a: x\n"):
         self.text = text
@@ -360,6 +409,13 @@ class BoardZulip:
         self.next_id = 700
         self.edit_error = None
         self.post_error = None
+        self.delete_error = None
+        self.deleted = []
+
+    def delete(self, message_id):
+        if self.delete_error:
+            raise self.delete_error
+        self.deleted.append(message_id)
 
     def post_stream(self, channel, topic, text):
         if self.post_error:
@@ -405,11 +461,21 @@ class BoardMessage(unittest.TestCase):
         self.assertEqual(again.tick(), "edited")
         self.assertEqual(len(z.posts), 1)
 
-    def test_a_deleted_message_is_posted_again(self):
+    def test_a_refused_edit_posts_a_new_board_and_removes_the_old(self):
+        # 400 is "gone" or "past the edit time limit": either way one board stays one board.
         b, z, state = self.board()
         b.tick()
         b.pod.text = "# Board\n\n(no desks)\n"
         z.edit_error = http(400)
+        self.assertEqual(b.tick(), "posted")
+        self.assertEqual(state.board()["message_id"], 702)
+        self.assertEqual(z.deleted, [701])
+
+    def test_an_old_board_that_cannot_be_removed_is_only_logged(self):
+        b, z, state = self.board()
+        b.tick()
+        b.pod.text = "# Board\n\n(no desks)\n"
+        z.edit_error, z.delete_error = http(400), OSError("down")
         self.assertEqual(b.tick(), "posted")
         self.assertEqual(state.board()["message_id"], 702)
 

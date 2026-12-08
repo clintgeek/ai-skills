@@ -459,6 +459,9 @@ def extract_reply(output_kind, stdout_text, out_file_text, json_keys):
     return (stdout_text or "").strip(), None
 
 
+FOOTER_LINE = re.compile(r"^\s*\W{0,3}\s*also ran on\s*:", re.IGNORECASE)
+
+
 def command_model(cmd):
     """The model a built command line asks for with --model, or None."""
     for i, part in enumerate(cmd):
@@ -1100,7 +1103,9 @@ class Board:
                 if e.code != 400:
                     log("board: edit refused", e.code, "- trying again later")
                     return "skipped"
-                log("board: the old message is gone; posting a new one")
+                # Gone, or past the realm's edit time limit: a new one is posted and the
+                # old one removed, so one board stays one board either way.
+                log("board: Zulip refused the edit; posting a new board and removing the old one")
             except Exception as e:
                 log("board: could not edit:", type(e).__name__, "- trying again later")
                 return "skipped"
@@ -1110,7 +1115,13 @@ class Board:
             log("board: could not post:", type(e).__name__)
             return "skipped"
         if isinstance(mid, int) and not isinstance(mid, bool):
+            old = rec.get("message_id")
             self.state.set_board(mid, digest)
+            if old and old != mid:
+                try:
+                    self.zulip.delete(old)
+                except Exception as e:
+                    log("board: could not remove the old board:", type(e).__name__)
             return "posted"
         return "skipped"
 
@@ -1460,7 +1471,7 @@ class Agent:
         self.pod = pod if self.pod_member else None
         self.pod_markers = conf.get("pod_markers", "working")
         self.ack_everyone = conf.get("ack_everyone", True)
-        self.progress_every = max(0.01, float(conf.get("progress_every", PROGRESS_EVERY)))
+        self.progress_every = float(conf.get("progress_every", PROGRESS_EVERY))   # 0 = never
         self.session_idle_reset = int(conf.get("session_idle_reset", SESSION_IDLE_RESET))   # 0 = never
 
     # ---- two-key hooks -----------------------------------------------------
@@ -1636,9 +1647,10 @@ class Agent:
                     and running_in != key and key not in self.queued_told)
             if tell:
                 self.queued_told.add(key)
-        if tell:
-            where = f"#{running_in[1]} > {running_in[2]}" if running_in[0] == "stream" else "a direct message"
-            self._post(msg, f"{self.display}: queued behind a turn in {where}; I'll get to it.")
+        if tell and not self.state.paused(self.name):
+            # Where the other turn runs is not said: it may be a channel or a person this
+            # conversation's readers should not learn about.
+            self._post(msg, f"{self.display}: queued behind a turn in another conversation; I'll get to it.")
         return verdict
 
     def _checked_order(self, ref, wake, now):
@@ -1775,7 +1787,7 @@ class Agent:
                 return
             # A long turn edits that same message, so the owner can see it is still alive
             # without a new post each time. Never after the turn ends or the stop word.
-            while not done.wait(self.progress_every):
+            while self.progress_every > 0 and not done.wait(max(0.01, self.progress_every)):
                 if self.state.paused(self.name) or self.state.stopped_at(self.name) != stop_mark:
                     return
                 minutes = int((time.monotonic() - began) // 60)
@@ -1836,14 +1848,19 @@ class Agent:
         wait = None
         if self.track_waits:
             reply, wait = find_wait(reply, mode)
+        # A footer line is the bridge's alone: one an agent wrote itself is taken out.
+        reply = "\n".join(l for l in reply.split("\n") if not FOOTER_LINE.match(l)).rstrip()
         if not reply:
             reply = f"{self.display}: (the turn finished without a reply)"
-        if footer:
-            # After the waiting line has been taken off, so that line is still found last.
-            reply = reply.rstrip() + "\n\n" + footer
-        text = clip(quiet(reply))
+        # Room for the footer is kept before cutting, so a long reply can neither push the
+        # footer out nor be judged "cut" because of it.
+        room = MAX_POST_CHARS - (len(footer) + 2 if footer else 0)
+        text = clip(quiet(reply), room)
         if wait and wait["kind"] == "question" and text != quiet(reply):
             wait = None     # the reply was cut for length, so the question is not in what the owner can read
+        if footer:
+            # After the waiting line has been taken off, so that line was still found last.
+            text = text.rstrip() + "\n\n" + footer
         posted = self._post(last, text)
         if wait and isinstance(posted, int) and not isinstance(posted, bool):
             # Only once Zulip holds the message: a wait the owner cannot see is not a wait.
