@@ -352,8 +352,48 @@ class GemmyRound1(unittest.TestCase):
             def board(self):
                 return "# Board\n"
         z = BoardZulip()
-        zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0).tick()
+        zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0, names={"qwen": "qwen"}).tick()
         self.assertNotIn("Open work orders", z.posts[0][2])
+
+
+class GemmyRound2(unittest.TestCase):
+    def test_an_edited_close_still_closes(self):
+        a = agent()
+        open_order(a)
+        m = msg(55, OWNER, "work order closed", topic="parser")
+        m["last_edit_timestamp"] = 999_999
+        a.handle(m); drain(a)
+        self.assertEqual(ask(a), [zb.READONLY])
+
+    def test_board_resolves_callsigns_and_keeps_orders_for_other_bridges(self):
+        class Pod:
+            def board(self):
+                return "# Board\n"
+
+        def shown(text, names):
+            a = agent()
+            open_order(a, text=text, age=60)
+            a.handle(msg(70, OWNER, "hive stop")); drain(a)
+            z = BoardZulip()
+            zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0, names=names).tick()
+            return "Open work orders" in z.posts[0][2]
+        self.assertFalse(shown("work order: qwen — parser", {"qwen": "qwen"}))
+        self.assertFalse(shown("work order: q7 — parser", {"qwen": "qwen", "q7": "qwen"}))   # by callsign
+        self.assertTrue(shown("work order: qwen, mac — parser", {"qwen": "qwen"}))          # mac is elsewhere
+
+    def test_codex_sandbox_in_any_form_and_every_occurrence(self):
+        ok = zb.order_command_problems
+        self.assertEqual(ok("o", ["codex", "--sandbox=workspace-write"]), [])
+        self.assertTrue(ok("o", ["codex", "--sandbox", "workspace-write", "--sandbox=danger-full-access"]))
+        self.assertTrue(ok("o", ["codex", "-s", "workspace-write", "-s=danger-full-access"]))
+        # A later value the bypass scan does not know must still be refused.
+        self.assertTrue(ok("o", ["codex", "--sandbox", "workspace-write", "--sandbox=something-else"]))
+
+    def test_claude_disallowed_tools_once_and_in_either_form(self):
+        ok = zb.order_command_problems
+        self.assertEqual(ok("o", ["claude", "--disallowedTools=" + ",".join(zb.ORDER_DENY_CLAUDE)]), [])
+        twice = ["claude", "--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowedTools", "Bash(x:*)"]
+        self.assertTrue(any("once" in p for p in ok("o", twice)))
 
 
 class OrderEnvironment(unittest.TestCase):

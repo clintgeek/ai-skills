@@ -236,19 +236,32 @@ def order_command_problems(where, cmd):
     if prog == "claude":
         # The entries must be the arguments of --disallowedTools itself (up to the next
         # option), not text somewhere else on the line, such as under --allowedTools.
+        at = [i for i, p in enumerate(flat) if str(p) == "--disallowedTools" or str(p).startswith("--disallowedTools=")]
+        if len(at) > 1:
+            return [f"{where} must give --disallowedTools once: a second one may replace the first"]
         denied = []
-        if "--disallowedTools" in flat:
-            for p in flat[flat.index("--disallowedTools") + 1:]:
-                if str(p).startswith("-"):
-                    break
-                denied += [x.strip() for x in str(p).split(",")]
+        if at:
+            i = at[0]
+            if "=" in str(flat[i]):
+                denied += [x.strip() for x in str(flat[i]).split("=", 1)[1].split(",")]
+            else:
+                for p in flat[i + 1:]:
+                    if str(p).startswith("-"):
+                        break
+                    denied += [x.strip() for x in str(p).split(",")]
         missing = [d for d in ORDER_DENY_CLAUDE if d not in denied]
         if missing:
             return [f"{where} must deny these tools with --disallowedTools: " + ", ".join(missing or ORDER_DENY_CLAUDE)]
         return []
     if prog == "codex":
-        sandbox = [flat[i + 1] for i, p in enumerate(flat[:-1]) if p in ("--sandbox", "-s")]
-        if not sandbox or sandbox[-1] not in ("workspace-write", "read-only"):
+        sandbox = []
+        for i, p in enumerate(flat):
+            p = str(p)
+            if p in ("--sandbox", "-s"):
+                sandbox.append(str(flat[i + 1]) if i + 1 < len(flat) else "")
+            elif p.startswith(("--sandbox=", "-s=")):
+                sandbox.append(p.split("=", 1)[1])
+        if not sandbox or any(x not in ("workspace-write", "read-only") for x in sandbox):
             return [f"{where} must run codex in the workspace-write (or read-only) sandbox"]
         return []
     return [f"{where}: no known way to block risky tools for {prog!r}; leave commands.order out "
@@ -1169,8 +1182,10 @@ class Board:
     only shows them. The message is edited when the render changes, and posted again
     only if Zulip says the old one is gone, never on a network hiccup."""
 
-    def __init__(self, pod, zulip, state, channel, topic, every=BOARD_EVERY, sleep=time.sleep, clock=time.time):
+    def __init__(self, pod, zulip, state, channel, topic, every=BOARD_EVERY, sleep=time.sleep, clock=time.time,
+                 names=None):
         self.pod, self.zulip, self.state = pod, zulip, state
+        self.names = dict(names or {})   # lower-cased name or callsign -> this bridge's agent name
         self.channel, self.topic, self.every, self.sleep, self.clock = channel, topic, every, sleep, clock
 
     def orders(self):
@@ -1181,9 +1196,12 @@ class Board:
                 return False
             if r.get("opened_at", 0) <= self.state.last_close(r.get("channel"), r.get("topic")):
                 return False
-            # Dead once every agent it names on this bridge was stopped after it opened.
-            stops = [self.state.stopped_at(a) for a in r.get("agents") or ()]
-            return not stops or not all(s >= r.get("opened_at", 0) for s in stops)
+            # Dead once every agent it names was stopped after it opened. An agent on
+            # another bridge cannot be judged from here, so it keeps the order shown.
+            named = r.get("agents") or ()
+            if not named or any(a not in self.names for a in named):
+                return True
+            return not all(self.state.stopped_at(self.names[a]) >= r.get("opened_at", 0) for a in named)
         live = [r for r in self.state.work_orders() if alive(r)]
         live.sort(key=lambda r: r.get("opened_at", 0), reverse=True)
         out = []
@@ -1818,15 +1836,16 @@ class Agent:
         if isinstance(when, bool) or not isinstance(when, (int, float)) or when <= 0:
             log(self.name, f"work order #{msg.get('id')} has no send time; ignored")
             return
+        key = conversation_key(msg)
+        if wo.get("close"):
+            # A close counts even if edited or moved: closing fails safe.
+            if self.state.close_work_orders(key[1], key[2], when):
+                log(self.name, f"work orders closed in {key[1]} > {key[2]} by #{msg.get('id')}")
+            return
         if msg.get("last_edit_timestamp") or msg.get("last_moved_timestamp"):
             # Someone else may have moved it into another topic, or the text changed
             # after it was sent: only an order as the owner sent it, where they sent it.
             log(self.name, f"work order #{msg.get('id')} was edited or moved; ignored")
-            return
-        key = conversation_key(msg)
-        if wo.get("close"):
-            if self.state.close_work_orders(key[1], key[2], when):
-                log(self.name, f"work orders closed in {key[1]} > {key[2]} by #{msg.get('id')}")
             return
         rec = {"id": msg.get("id"), "channel": key[1], "topic": key[2], "agents": wo["agents"],
                "scope": wo["scope"], "opened_at": when, "expires_at": when + wo["days"] * 86400}
@@ -2605,8 +2624,12 @@ def main():
     board_conf = (cfg.get("pod") or {}).get("board")
     poster = next((a for a in agents if board_conf and a.name == board_conf.get("as")), None)
     if poster is not None:
+        names = {}
+        for a in agents:
+            for n in [a.name] + list(a.callsigns):
+                names[n.lower()] = a.name
         board = Board(pod, poster.zulip, state, board_conf["channel"], board_conf["topic"],
-                      every=board_conf.get("every", BOARD_EVERY))
+                      every=board_conf.get("every", BOARD_EVERY), names=names)
         threading.Thread(target=board.forever, name="board", daemon=True).start()
     log("zulip-bridge running:", ", ".join(names))
     while True:
