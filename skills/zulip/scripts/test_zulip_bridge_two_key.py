@@ -387,7 +387,7 @@ class GemmyCodeRound1(unittest.TestCase):
 class OrderCopyRound1(unittest.TestCase):
     def setUp(self):
         import tempfile, shutil
-        self.tmp = tempfile.mkdtemp(prefix="oc-")
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="oc-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def test_a_dot_git_symlink_or_a_repository_above(self):
@@ -492,7 +492,7 @@ class GemmyCodeRound2(unittest.TestCase):
 
     def test_order_folders_finds_the_pod_repository_and_skips_bare_names(self):
         import tempfile, shutil
-        t = tempfile.mkdtemp(prefix="of-"); self.addCleanup(shutil.rmtree, t, True)
+        t = os.path.realpath(tempfile.mkdtemp(prefix="of-")); self.addCleanup(shutil.rmtree, t, True)
         os.makedirs(os.path.join(t, "pod", ".git")); os.makedirs(os.path.join(t, "pod", "a", "b"))
         tool = os.path.join(t, "pod", "a", "b", "pod")
         self.assertIn(os.path.realpath(os.path.join(t, "pod")), zb.order_folders({}, "x", {"pod": {"tool": tool}}))
@@ -503,7 +503,7 @@ class GemmyCodeRound2(unittest.TestCase):
 class GemmyCodeRound3(unittest.TestCase):
     def test_order_folders_resolve_symlinks(self):
         import tempfile, shutil
-        t = tempfile.mkdtemp(prefix="of3-"); self.addCleanup(shutil.rmtree, t, True)
+        t = os.path.realpath(tempfile.mkdtemp(prefix="of3-")); self.addCleanup(shutil.rmtree, t, True)
         real = os.path.join(t, "secrets"); os.makedirs(real)
         open(os.path.join(real, "bot.rc"), "w").close()
         os.makedirs(os.path.join(t, "cfg")); os.symlink(os.path.join(real, "bot.rc"), os.path.join(t, "cfg", "bot.rc"))
@@ -515,7 +515,7 @@ class GemmyCodeRound3(unittest.TestCase):
 
     def test_a_symlinked_zuliprc_protects_both_folders(self):
         import tempfile, shutil
-        t = tempfile.mkdtemp(prefix="of4-"); self.addCleanup(shutil.rmtree, t, True)
+        t = os.path.realpath(tempfile.mkdtemp(prefix="of4-")); self.addCleanup(shutil.rmtree, t, True)
         os.makedirs(os.path.join(t, "secrets")); open(os.path.join(t, "secrets", "bot.rc"), "w").close()
         os.makedirs(os.path.join(t, "work")); os.symlink(os.path.join(t, "secrets", "bot.rc"), os.path.join(t, "work", "z.rc"))
         got = zb.order_folders({"a": {"zuliprc": os.path.join(t, "work", "z.rc"), "workdir": 5}}, "a")

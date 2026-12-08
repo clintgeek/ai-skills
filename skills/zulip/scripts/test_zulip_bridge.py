@@ -957,7 +957,7 @@ class TwoKeyPlumbing(unittest.TestCase):
 
     def test_the_environment_really_reaches_the_program(self):
         a = zb.Agent("qwen", {"zuliprc": "x", "callsigns": ["Qwen"], "output": "stdout",
-                              "workdir": tempfile.mkdtemp(), "working_env": {"TWOKEY_PROBE": "hello"},
+                              "workdir": os.path.realpath(tempfile.mkdtemp()), "working_env": {"TWOKEY_PROBE": "hello"},
                               "commands": {"working": ["sh", "-c", "printf %s \"$TWOKEY_PROBE\""],
                                            "readonly": ["sh", "-c", "printf %s \"$TWOKEY_PROBE\""]}},
                      OWNER, zb.State(os.path.join(tempfile.mkdtemp(), "s.json")), zulip=FakeZulip())

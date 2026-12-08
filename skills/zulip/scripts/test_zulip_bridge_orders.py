@@ -16,7 +16,7 @@ import test_zulip_bridge as tb  # noqa: E402
 zb, msg, drain, make_agent = tb.zb, tb.msg, tb.drain, tb.make_agent
 OWNER, MANAGER, OTHER_BOT = tb.OWNER, tb.MANAGER, tb.OTHER_BOT
 DENY = ["--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE)
-_TMP = tempfile.mkdtemp(prefix="wo-sandbox-")
+_TMP = os.path.realpath(tempfile.mkdtemp(prefix="wo-sandbox-"))  # macOS: /var is a symlink
 atexit.register(shutil.rmtree, _TMP, True)
 
 
@@ -315,6 +315,77 @@ class Teammate(unittest.TestCase):
         self.assertEqual(os.path.realpath(reply.strip()), os.path.realpath(ORDER_WD))
         ok, reply, _ = a._run_program(zb.READONLY, "hi", ("stream", "general", "t"))[:3]
         self.assertNotEqual(os.path.realpath(reply.strip() or "/"), os.path.realpath(ORDER_WD))
+
+
+class TeammateInWorkdir(unittest.TestCase):
+    """teammate_turns "workdir" (fewer safeguards, 2026-12-07): a teammate's request runs in the
+    agent's real workdir with its working command, on a branch, instead of the sandboxed copy."""
+
+    def wd_agent(self, **conf):
+        a = agent(teammate_turns="workdir", **conf)
+        a.conf["commands"].pop("order")
+        a.order_workdir = None
+        return a
+
+    def test_a_teammate_gets_a_turn_with_no_order_command_or_order_workdir(self):
+        self.assertEqual(ask(self.wd_agent()), [zb.ORDER])
+
+    def test_without_the_setting_the_same_agent_stays_read_only(self):
+        a = agent()
+        a.conf["commands"].pop("order")
+        self.assertEqual(ask(a), [zb.READONLY])
+
+    def test_non_delegators_and_direct_messages_stay_read_only(self):
+        self.assertEqual(ask(self.wd_agent(), sender=OTHER_BOT), [zb.READONLY])
+        a = self.wd_agent()
+        a.handle(msg(60, MANAGER, "Qwen: do it", dm=True)); drain(a)
+        self.assertEqual([c[0] for c in a.calls], [zb.READONLY])
+
+    def test_a_stopped_agent_takes_nothing(self):
+        a = self.wd_agent()
+        a.handle(msg(55, OWNER, "hive stop")); drain(a)
+        self.assertEqual(ask(a), [])
+
+    def test_the_prompt_says_real_checkout_branch_and_propose(self):
+        a = self.wd_agent()
+        ask(a)
+        prompt = a.calls[-1][1]
+        self.assertIn("a teammate (NOT the owner)", prompt)
+        self.assertIn("real checkout, on a branch", prompt)
+        self.assertIn("propose it", prompt)
+        self.assertNotIn("git bundle or patch in this folder", prompt)
+
+    def test_the_turn_runs_the_working_command_in_the_workdir(self):
+        bindir = os.path.join(_TMP, "bin-wd")
+        os.makedirs(bindir, exist_ok=True)
+        fake = os.path.join(bindir, "work")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\ncat >/dev/null\necho \"$1 $(pwd)\"\n")
+        os.chmod(fake, 0o755)
+        a = self.wd_agent(commands={"working": [fake, "working-cmd"]})
+        ok, reply, _ = a._run_program(zb.ORDER, "hi", ("stream", "general", "t"))[:3]
+        self.assertTrue(ok)
+        word, where = reply.strip().split(" ", 1)
+        self.assertEqual(word, "working-cmd")
+        self.assertEqual(os.path.realpath(where), os.path.realpath(WORKDIR))
+
+    def test_the_setting_is_checked(self):
+        cfg = {"owner_user_id": 8, "agents": {"s": {"zuliprc": "x", "callsigns": ["S"], "teammate_turns": "anywhere",
+               "commands": {"working": ["claude"], "readonly": ["claude"]}}}}
+        self.assertTrue(any("teammate_turns" in p for p in zb.validate_config(cfg)))
+        cfg["agents"]["s"]["teammate_turns"] = "workdir"
+        self.assertFalse(any("teammate_turns" in p for p in zb.validate_config(cfg)))
+
+
+class OwnerOrderPrompt(unittest.TestCase):
+    def test_a_passed_on_order_shows_when_it_was_sent(self):
+        order = msg(50, OWNER, "go time", topic="parser")
+        wake = msg(51, MANAGER, "Qwen: [order #50] pull and restart", topic="parser")
+        prompt = zb.build_prompt("Qwen", zb.WORKING, [wake], OWNER, order=order)
+        self.assertRegex(prompt, r"\(#50, sent \d{4}-\d\d-\d\d \d\d:\d\d")
+        self.assertNotIn("unknown time", prompt)
+        self.assertIn("in this topic", prompt)
+        self.assertIn("=== The owner's order ===", prompt)
 
 
 class OrderWorkdirRules(unittest.TestCase):
