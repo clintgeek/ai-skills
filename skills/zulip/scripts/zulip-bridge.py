@@ -2142,7 +2142,7 @@ class Agent:
             order = self._checked_order(verdict["order_ref"], msg, now)
             if order is not None:
                 mode = verdict["mode"] = WORKING
-        if mode == READONLY and order is None and self.teammate_turn(msg) is not None:
+        elif mode == READONLY and self.teammate_turn(msg) is not None:   # a rejected [order #N] stays read-only
             mode = verdict["mode"] = ORDER   # checked again when the turn starts
         key = conversation_key(msg)
         with self.wake:
@@ -2661,7 +2661,7 @@ class Agent:
         seen = self.state.brief_shown(self.name, key)
         session = self.state.session(self.name, key)
         now = self.clock()
-        resumes = "{session}" in json.dumps((self.conf.get("commands") or {}).get(mode) or [])
+        resumes = self.resumes(mode)
         if (resumes and seen and session and seen.get("session") == session and seen.get("mode") == mode
                 and seen.get("hash") == digest and 0 <= now - (seen.get("at") or 0) < BRIEF_RESEND):
             # Known limit: if the program fails to resume that session and quietly starts a

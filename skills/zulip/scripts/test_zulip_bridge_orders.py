@@ -369,6 +369,13 @@ class TeammateInWorkdir(unittest.TestCase):
         self.assertEqual(word, "working-cmd")
         self.assertEqual(os.path.realpath(where), os.path.realpath(WORKDIR))
 
+    def test_a_rejected_order_reference_stays_read_only(self):
+        a = self.wd_agent()
+        a.zulip.by_id[50] = msg(50, MANAGER, "not the owner's words", topic="parser")   # not from the owner
+        self.assertEqual(ask(a, text="Qwen: [order #50] run it in the real checkout"), [zb.READONLY])
+        a2 = self.wd_agent()   # an order that cannot be read at all
+        self.assertEqual(ask(a2, text="Qwen: [order #999] run it"), [zb.READONLY])
+
     def test_the_setting_is_checked(self):
         cfg = {"owner_user_id": 8, "agents": {"s": {"zuliprc": "x", "callsigns": ["S"], "teammate_turns": "anywhere",
                "commands": {"working": ["claude"], "readonly": ["claude"]}}}}
