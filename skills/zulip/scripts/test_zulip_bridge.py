@@ -50,6 +50,12 @@ class FakeZulip:
     def messages_after(self, message_id, limit=100):
         return [m for m in self.backlog if m["id"] > message_id][:limit]
 
+    def topic_after(self, channel, topic, message_id, limit=200):
+        same = [m for m in self.by_id.values() if m.get("type") == "stream"
+                and str(m.get("display_recipient")).lower() == str(channel).lower()
+                and str(m.get("subject")).lower() == str(topic).lower() and m["id"] > message_id]
+        return sorted(same, key=lambda m: m["id"])[:limit]
+
     def reply(self, m, text):
         self.posts.append((m.get("id"), text))
 
