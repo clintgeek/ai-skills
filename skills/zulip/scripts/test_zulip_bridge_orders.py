@@ -1,4 +1,4 @@
-"""Work orders (#1061): the owner's ticket is the permission, inside its topic.
+"""Teammate (order) turns: the sandbox checks, and safe work from any teammate (team autonomy).
 
 Run: python3 test_zulip_bridge_orders.py
 """
@@ -32,8 +32,10 @@ def sandbox_file(name="sandbox.json", **changes):
 
 
 SANDBOX = sandbox_file()
-WORKDIR = os.path.join(_TMP, "work")
+WORKDIR = os.path.join(_TMP, "work")            # the agent's own workdir (unsandboxed turns)
+ORDER_WD = os.path.join(_TMP, "order-copy")     # its separate copy for teammates' turns
 os.makedirs(WORKDIR)
+os.makedirs(ORDER_WD)
 SAFE = ["--restricted", "--strict-mcp-config", "--settings", SANDBOX]
 ORDER_CMD = ["claude", "-p", "--permission-mode", "acceptEdits"] + SAFE + DENY
 
@@ -42,14 +44,8 @@ def agent(**conf):
     cmds = {"working": ["true"], "readonly": ["true"], "order": ORDER_CMD}
     cmds.update(conf.pop("commands", {}))
     conf.setdefault("workdir", WORKDIR)
+    conf.setdefault("order_workdir", ORDER_WD)
     return make_agent(commands=cmds, **conf)
-
-
-def open_order(a, text="work order: qwen — write the parser tests", mid=50, topic="parser", age=0, sender=OWNER):
-    a.handle(msg(mid, sender, text, topic=topic, age=age))
-    drain(a)
-    a.calls.clear()
-    a.zulip.posts.clear()
 
 
 def ask(a, sender=MANAGER, text="Qwen: please add the edge cases", topic="parser", mid=60, age=0):
@@ -58,293 +54,8 @@ def ask(a, sender=MANAGER, text="Qwen: please add the edge cases", topic="parser
     return [c[0] for c in a.calls]
 
 
-class Parsing(unittest.TestCase):
-    def test_the_first_line_opens_an_order(self):
-        self.assertEqual(zb.parse_work_order("work order: qwen, codex — the parser\nmore words"),
-                         {"agents": ["qwen", "codex"], "scope": "the parser", "days": 14})
 
-    def test_days_and_the_cap(self):
-        self.assertEqual(zb.parse_work_order("Work Order: qwen - parser for 3d")["days"], 3)
-        self.assertEqual(zb.parse_work_order("work order: qwen -- parser for 90 days")["days"], 30)
-
-    def test_bold_is_fine(self):
-        self.assertEqual(zb.parse_work_order("**work order: qwen — parser**")["agents"], ["qwen"])
-
-    def test_only_the_first_line(self):
-        self.assertIsNone(zb.parse_work_order("hello\nwork order: qwen — parser"))
-
-    def test_never_from_a_quote_or_code(self):
-        for text in ("> work order: qwen — parser", "```\nwork order: qwen — parser\n```",
-                     "`work order: qwen — parser`"):
-            self.assertIsNone(zb.parse_work_order(text), text)
-
-    def test_needs_agents_and_a_scope(self):
-        for text in ("work order: — parser", "work order: qwen —", "work order: qwen", "work order: q!x — parser"):
-            self.assertIsNone(zb.parse_work_order(text), text)
-
-    def test_closing(self):
-        self.assertEqual(zb.parse_work_order("work order closed."), {"close": True})
-        self.assertIsNone(zb.parse_work_order("is the work order closed?"))
-
-
-class Opening(unittest.TestCase):
-    def test_only_the_owner_opens_one(self):
-        a = agent()
-        open_order(a, sender=MANAGER)
-        open_order(a, sender=OTHER_BOT, mid=51)
-        self.assertEqual(a.state.work_orders(), [])
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_a_quoted_order_opens_nothing(self):
-        a = agent()
-        open_order(a, text="> work order: qwen — write the parser tests")
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_the_owner_opens_one_and_it_is_kept_in_state(self):
-        a = agent()
-        open_order(a)
-        [rec] = a.state.work_orders()
-        self.assertEqual((rec["id"], rec["topic"], rec["agents"]), (50, "parser", ["qwen"]))
-        again = zb.State(a.state.path).work_orders()
-        self.assertEqual(len(again), 1)   # survives a restart
-
-
-class WhatItAllows(unittest.TestCase):
-    def test_right_topic_delegator_named_agent_is_an_order_turn(self):
-        a = agent()
-        open_order(a)
-        self.assertEqual(ask(a), [zb.ORDER])
-
-    def test_each_condition_on_its_own(self):
-        cases = {
-            "another topic": dict(topic="elsewhere"),
-            "not a delegator": dict(sender=OTHER_BOT),
-        }
-        for why, kw in cases.items():
-            a = agent()
-            open_order(a)
-            self.assertEqual(ask(a, **kw), [zb.READONLY], why)
-
-    def test_an_agent_the_order_does_not_name(self):
-        a = agent()
-        open_order(a, text="work order: codex — write the parser tests")
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_a_message_that_does_not_name_the_agent_starts_nothing(self):
-        a = agent()
-        open_order(a)
-        self.assertEqual(ask(a, text="the parser is coming along"), [])
-
-    def test_direct_messages_stay_read_only(self):
-        a = agent()
-        open_order(a)
-        a.handle(msg(60, MANAGER, "Qwen: do it", dm=True)); drain(a)
-        self.assertEqual([c[0] for c in a.calls], [zb.READONLY])
-
-    def test_no_order_command_means_read_only(self):
-        a = make_agent()
-        open_order(a)
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_no_turn_count_and_no_12_hour_clock(self):
-        a = agent()
-        open_order(a, age=3 * 86400)
-        kinds = []
-        for i in range(12):
-            a.bot_turn_times.clear()       # the separate bot-chain brake is not what is tested here
-            kinds += ask(a, mid=100 + i)
-            a.calls.clear()
-        self.assertEqual(kinds, [zb.ORDER] * 12)
-
-    def test_the_bot_chain_brake_still_applies(self):
-        a = agent()
-        open_order(a)
-        kinds = []
-        for i in range(5):
-            kinds += ask(a, mid=100 + i)
-            a.calls.clear()
-        self.assertEqual(kinds, [zb.ORDER] * zb.BOT_CHAIN_LIMIT)
-
-    def test_the_prompt_names_the_order_and_the_limits(self):
-        a = agent()
-        open_order(a)
-        ask(a)
-        a.handle(msg(61, MANAGER, "Qwen: one more", topic="parser")); drain(a)
-        prompt = a.calls[-1][1]
-        self.assertIn("work order #50: write the parser tests", prompt)
-        self.assertIn("risky actions", prompt)
-        self.assertNotIn("=== The owner's order ===", prompt)
-
-    def test_the_old_order_reference_path_is_unchanged(self):
-        a = agent()
-        a.zulip.by_id[100] = msg(100, OWNER, "please get the parser tests written", topic="parser")
-        self.assertEqual(ask(a, text="Qwen: [order #100] write them"), [zb.WORKING])
-
-
-class Ending(unittest.TestCase):
-    def test_close(self):
-        a = agent()
-        open_order(a)
-        open_order(a, text="work order closed", mid=55)
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_close_only_counts_in_its_own_topic(self):
-        a = agent()
-        open_order(a)
-        open_order(a, text="work order closed", mid=55, topic="elsewhere")
-        self.assertEqual(ask(a), [zb.ORDER])
-
-    def test_close_only_by_the_owner(self):
-        a = agent()
-        open_order(a)
-        open_order(a, text="work order closed", mid=55, sender=MANAGER)
-        self.assertEqual(ask(a), [zb.ORDER])
-
-    def test_expiry(self):
-        a = agent()
-        open_order(a, text="work order: qwen — parser for 2d", age=3 * 86400)
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_hive_stop_ends_it_and_resume_does_not_bring_it_back(self):
-        a = agent()
-        open_order(a, age=60)
-        a.handle(msg(70, OWNER, "hive stop")); drain(a)
-        a.handle(msg(71, OWNER, "hive resume")); drain(a)
-        a.calls.clear()
-        self.assertEqual(ask(a, mid=72), [zb.READONLY])
-
-    def test_an_order_opened_after_the_resume_works(self):
-        a = agent()
-        a.test_clock.t = 1_000_000.0 - 600          # the stop is ten minutes ago
-        a.handle(msg(70, OWNER, "hive stop", age=600)); drain(a)
-        a.handle(msg(71, OWNER, "hive resume", age=500)); drain(a)
-        a.test_clock.t = 1_000_000.0
-        open_order(a, mid=80, age=10)
-        self.assertEqual(ask(a, mid=81), [zb.ORDER])
-
-    def test_closed_while_queued_runs_read_only(self):
-        a = agent()
-        open_order(a)
-        a.handle(msg(60, MANAGER, "Qwen: please", topic="parser"))   # queued as an order turn
-        a.state.close_work_orders("general", "parser", 2_000_000)
-        drain(a)
-        self.assertEqual([c[0] for c in a.calls], [zb.READONLY])
-
-
-class OrderCommandConfig(unittest.TestCase):
-    def cfg(self, order):
-        return {"owner_user_id": 8, "agents": {"server": {"zuliprc": "x", "callsigns": ["Server"], "workdir": WORKDIR,
-            "commands": {"working": ["claude"], "readonly": ["claude"], "order": order}}}}
-
-    def test_the_deny_list_is_required(self):
-        self.assertEqual(zb.validate_config(self.cfg(ORDER_CMD)), [])
-        short = ["claude", "-p", "--disallowedTools", "Bash(docker:*)"]
-        self.assertTrue(any("must deny" in p for p in zb.validate_config(self.cfg(short))))
-
-    def test_a_bypass_flag_is_refused(self):
-        self.assertTrue(zb.validate_config(self.cfg(ORDER_CMD + ["--dangerously-skip-permissions"])))
-        self.assertTrue(zb.validate_config(self.cfg(ORDER_CMD + ["--permission-mode", "bypassPermissions"])))
-
-    def test_codex_needs_its_sandbox(self):
-        self.assertEqual(zb.validate_config(self.cfg(["codex", "exec", "--sandbox", "workspace-write"])), [])
-        self.assertTrue(zb.validate_config(self.cfg(["codex", "exec"])))
-        self.assertTrue(zb.validate_config(self.cfg(["codex", "exec", "--sandbox", "danger-full-access"])))
-
-    def test_an_unknown_program_gets_no_order_turns(self):
-        self.assertTrue(any("no known way" in p for p in zb.validate_config(self.cfg(["agy", "-p"]))))
-
-
-class Board(unittest.TestCase):
-    def test_open_orders_head_the_board(self):
-        a = agent()
-        open_order(a)
-
-        class Pod:
-            def board(self):
-                return "# Board\n\n## Doing\n- server: [doing] a: x\n"
-        z = BoardZulip()
-        b = zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0)
-        b.tick()
-        text = z.posts[0][2]
-        self.assertIn("## Open work orders", text)
-        self.assertLess(text.index("Open work orders"), text.index("## Doing"))
-        self.assertIn("#50", text)
-        self.assertIn("write the parser tests", text)
-
-    def test_closed_or_expired_orders_are_not_shown(self):
-        a = agent()
-        open_order(a)
-        a.state.close_work_orders("general", "parser", 2_000_000)
-
-        class Pod:
-            def board(self):
-                return "# Board\n"
-        z = BoardZulip()
-        zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0).tick()
-        self.assertNotIn("Open work orders", z.posts[0][2])
-
-
-class GemmyRound1(unittest.TestCase):
-    """Gemmy's review of work orders (#1068)."""
-
-    def test_close_matches_the_topic_without_case(self):
-        a = agent()
-        open_order(a, topic="Auth-Fix")
-        open_order(a, text="work order closed", mid=55, topic="auth-fix")
-        self.assertEqual(ask(a, topic="Auth-Fix"), [zb.READONLY])
-
-    def test_an_order_matches_its_topic_without_case(self):
-        a = agent()
-        open_order(a, topic="Auth-Fix")
-        self.assertEqual(ask(a, topic="auth-fix"), [zb.ORDER])
-
-    def test_a_hyphen_inside_a_word_is_not_the_separator(self):
-        self.assertIsNone(zb.parse_work_order("work order: dev-ops — check logs"))
-        self.assertEqual(zb.parse_work_order("work order: qwen - check logs")["agents"], ["qwen"])
-
-    def test_an_indented_code_block_is_not_an_order(self):
-        self.assertIsNone(zb.parse_work_order("    work order: qwen — parser"))
-        self.assertIsNone(zb.parse_work_order("\twork order: qwen — parser"))
-
-    def test_an_edited_or_moved_order_is_ignored(self):
-        for field in ("last_edit_timestamp", "last_moved_timestamp"):
-            a = agent()
-            m = msg(50, OWNER, "work order: qwen — parser", topic="parser")
-            m[field] = 999_999
-            a.handle(m); drain(a)
-            self.assertEqual(a.state.work_orders(), [], field)
-
-    def test_an_order_without_a_send_time_is_ignored(self):
-        a = agent()
-        m = msg(50, OWNER, "work order: qwen — parser", topic="parser")
-        m["timestamp"] = 0
-        a.handle(m); drain(a)
-        self.assertEqual(a.state.work_orders(), [])
-
-    def test_a_close_seen_before_its_order_still_counts(self):
-        a = agent()
-        open_order(a, text="work order closed", mid=55, age=0)
-        open_order(a, mid=50, age=60)          # older order, caught up after the close
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_a_new_order_after_a_close_works(self):
-        a = agent()
-        open_order(a, text="work order closed", mid=55, age=60)
-        open_order(a, mid=56, age=0)
-        self.assertEqual(ask(a), [zb.ORDER])
-
-    def test_a_batch_runs_as_an_order_only_if_every_message_qualifies(self):
-        # A backstop: take_batch already keeps modes apart, so this cannot be told apart
-        # from checking the last message alone. It pins the behaviour, not the guard.
-        a = agent()
-        open_order(a)
-        m1 = msg(60, MANAGER, "Qwen: first", topic="parser")
-        m2 = msg(61, MANAGER, "Qwen: second", topic="parser")
-        a.handle(m1); a.handle(m2)
-        a.state.close_work_orders("general", "parser", m1["timestamp"])   # closes the order for both
-        drain(a)
-        self.assertEqual([c[0] for c in a.calls], [zb.READONLY])
-
+class CommandChecks(unittest.TestCase):
     def test_nested_empty_command_does_not_crash_the_check(self):
         cfg = {"owner_user_id": 8, "agents": {"s": {"zuliprc": "x", "callsigns": ["S"], "commands": {
             "working": ["claude"], "readonly": ["claude"], "order": [[]]}}}}
@@ -360,50 +71,6 @@ class GemmyRound1(unittest.TestCase):
         self.assertTrue(zb.order_command_problems("o", ["codex", "exec", "echo workspace-write"]))
         self.assertTrue(zb.order_command_problems("o", ["codex", "exec", "--sandbox", "danger-full-access"]))
         self.assertEqual(zb.order_command_problems("o", ["codex", "exec", "-s", "workspace-write"]), [])
-
-    def test_the_prompt_says_guardrail_not_wall(self):
-        a = agent()
-        open_order(a)
-        ask(a)
-        self.assertIn("guardrail, not a wall", a.calls[-1][1] if a.calls else "")
-
-    def test_the_board_drops_an_order_once_its_agents_were_stopped(self):
-        a = agent()
-        open_order(a, age=60)
-        a.handle(msg(70, OWNER, "hive stop")); drain(a)
-
-        class Pod:
-            def board(self):
-                return "# Board\n"
-        z = BoardZulip()
-        zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0, names={"qwen": "qwen"}).tick()
-        self.assertNotIn("Open work orders", z.posts[0][2])
-
-
-class GemmyRound2(unittest.TestCase):
-    def test_an_edited_close_still_closes(self):
-        a = agent()
-        open_order(a)
-        m = msg(55, OWNER, "work order closed", topic="parser")
-        m["last_edit_timestamp"] = 999_999
-        a.handle(m); drain(a)
-        self.assertEqual(ask(a), [zb.READONLY])
-
-    def test_board_resolves_callsigns_and_keeps_orders_for_other_bridges(self):
-        class Pod:
-            def board(self):
-                return "# Board\n"
-
-        def shown(text, names):
-            a = agent()
-            open_order(a, text=text, age=60)
-            a.handle(msg(70, OWNER, "hive stop")); drain(a)
-            z = BoardZulip()
-            zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0, names=names).tick()
-            return "Open work orders" in z.posts[0][2]
-        self.assertFalse(shown("work order: qwen — parser", {"qwen": "qwen"}))
-        self.assertFalse(shown("work order: q7 — parser", {"qwen": "qwen", "q7": "qwen"}))   # by callsign
-        self.assertTrue(shown("work order: qwen, mac — parser", {"qwen": "qwen"}))          # mac is elsewhere
 
     def test_codex_sandbox_in_any_form_and_every_occurrence(self):
         ok = zb.order_command_problems
@@ -423,16 +90,28 @@ class GemmyRound2(unittest.TestCase):
         alias = ["claude", "--disallowedTools"] + list(zb.ORDER_DENY_CLAUDE) + ["--disallowed-tools=Bash(x:*)"]
         self.assertTrue(any("once" in p for p in ok("o", alias)))
 
-    def test_board_names_ignore_case(self):
-        class Pod:
-            def board(self):
-                return "# Board\n"
-        a = agent()
-        open_order(a, text="work order: qwen — parser", age=60)
-        a.handle(msg(70, OWNER, "hive stop")); drain(a)
-        z = BoardZulip()
-        zb.Board(Pod(), z, a.state, "agents", "board", clock=lambda: 1_000_000.0, names={"Qwen": "qwen"}).tick()
-        self.assertNotIn("Open work orders", z.posts[0][2])
+
+class OrderCommandConfig(unittest.TestCase):
+    def cfg(self, order):
+        return {"owner_user_id": 8, "agents": {"server": {"zuliprc": "x", "callsigns": ["Server"], "workdir": WORKDIR,
+            "order_workdir": ORDER_WD, "commands": {"working": ["claude"], "readonly": ["claude"], "order": order}}}}
+
+    def test_the_deny_list_is_required(self):
+        self.assertEqual(zb.validate_config(self.cfg(ORDER_CMD)), [])
+        short = ["claude", "-p", "--disallowedTools", "Bash(docker:*)"]
+        self.assertTrue(any("must deny" in p for p in zb.validate_config(self.cfg(short))))
+
+    def test_a_bypass_flag_is_refused(self):
+        self.assertTrue(zb.validate_config(self.cfg(ORDER_CMD + ["--dangerously-skip-permissions"])))
+        self.assertTrue(zb.validate_config(self.cfg(ORDER_CMD + ["--permission-mode", "bypassPermissions"])))
+
+    def test_codex_needs_its_sandbox(self):
+        self.assertEqual(zb.validate_config(self.cfg(["codex", "exec", "--sandbox", "workspace-write"])), [])
+        self.assertTrue(zb.validate_config(self.cfg(["codex", "exec"])))
+        self.assertTrue(zb.validate_config(self.cfg(["codex", "exec", "--sandbox", "danger-full-access"])))
+
+    def test_an_unknown_program_gets_no_order_turns(self):
+        self.assertTrue(any("no known way" in p for p in zb.validate_config(self.cfg(["agy", "-p"]))))
 
 
 class ClaudeSandbox(unittest.TestCase):
@@ -495,7 +174,6 @@ class ClaudeSandbox(unittest.TestCase):
         path = sandbox_file("later.json")
         a = agent(commands={"order": ["claude", "-p", "--permission-mode", "acceptEdits", "--restricted",
                                       "--strict-mcp-config", "--settings", path] + DENY})
-        open_order(a)
         self.assertEqual(ask(a), [zb.ORDER])
         sandbox_file("later.json", enabled=False)
         a.calls.clear()
@@ -547,16 +225,140 @@ class GemmyRound4(unittest.TestCase):
         mode = ["--permission-mode", "acceptEdits", "--restricted", "--strict-mcp-config"]
         self.assertTrue(any("disableAllHooks" in p for p in self.problems(mode + ["--settings", path])))
 
-    def test_no_workdir_means_no_order_turn(self):
-        a = agent(workdir=None)
-        a.conf.pop("workdir", None)
-        open_order(a)
+    def test_no_order_workdir_means_no_order_turn(self):
+        a = agent(order_workdir=None)
         self.assertEqual(ask(a), [zb.READONLY])
 
     def test_order_env_is_checked(self):
         cfg = {"owner_user_id": 8, "agents": {"s": {"zuliprc": "x", "callsigns": ["S"], "workdir": WORKDIR,
-               "order_env": {"A": 1}, "commands": {"working": ["claude"], "readonly": ["claude"], "order": ORDER_CMD}}}}
+               "order_workdir": ORDER_WD, "order_env": {"A": 1}, "commands": {"working": ["claude"], "readonly": ["claude"], "order": ORDER_CMD}}}}
         self.assertTrue(any("order_env" in p for p in zb.validate_config(cfg)))
+
+
+class Teammate(unittest.TestCase):
+    """Team autonomy tier 1: any teammate may ask any agent for safe work, sandboxed."""
+
+    def test_a_teammate_naming_the_agent_gets_a_sandboxed_turn_in_any_topic(self):
+        a = agent()
+        self.assertEqual(ask(a, topic="anything"), [zb.ORDER])
+        self.assertEqual(ask(a, topic="somewhere else", mid=61), [zb.ORDER, zb.ORDER])
+
+    def test_no_work_order_is_needed_and_work_order_text_does_nothing(self):
+        a = agent()
+        a.handle(msg(40, OWNER, "work order closed", topic="parser")); drain(a)
+        a.calls.clear()
+        self.assertEqual(ask(a), [zb.ORDER])
+        self.assertNotIn("work_orders", a.state.data)
+
+    def test_direct_messages_stay_read_only(self):
+        a = agent()
+        a.handle(msg(60, MANAGER, "Qwen: do it", dm=True)); drain(a)
+        self.assertEqual([c[0] for c in a.calls], [zb.READONLY])
+
+    def test_a_non_delegator_stays_read_only(self):
+        self.assertEqual(ask(agent(), sender=OTHER_BOT), [zb.READONLY])
+
+    def test_a_message_that_does_not_name_the_agent_starts_nothing(self):
+        self.assertEqual(ask(agent(), text="someone should add the edge cases"), [])
+
+    def test_no_order_command_means_read_only(self):
+        a = agent()
+        a.conf["commands"].pop("order")
+        self.assertEqual(ask(a), [zb.READONLY])
+
+    def test_a_stopped_agent_takes_nothing_and_a_resume_brings_it_back(self):
+        a = agent()
+        a.handle(msg(55, OWNER, "hive stop")); drain(a)
+        self.assertEqual(ask(a), [])
+        a.handle(msg(56, OWNER, "hive resume")); drain(a)
+        a.calls.clear()
+        a.test_clock.t += 30
+        self.assertEqual(ask(a, mid=62, age=-30), [zb.ORDER])
+
+    def test_a_message_sent_before_the_stop_is_never_an_order_turn(self):
+        a = agent()
+        a.handle(msg(55, OWNER, "hive stop")); drain(a)
+        a.handle(msg(56, OWNER, "hive resume")); drain(a)
+        a.calls.clear()
+        self.assertEqual(ask(a, mid=61, age=5), [zb.READONLY])
+
+    def test_the_bot_chain_brake_still_applies(self):
+        a = agent()
+        got = []
+        for i in range(zb.BOT_CHAIN_LIMIT + 2):
+            got = ask(a, mid=70 + i)
+        self.assertEqual(len(got), zb.BOT_CHAIN_LIMIT)
+
+    def test_the_prompt_says_teammate_sandbox_and_handover(self):
+        a = agent()
+        ask(a)
+        prompt = a.calls[-1][1]
+        self.assertIn("a teammate (NOT the owner)", prompt)
+        self.assertIn("git bundle", prompt)
+        self.assertIn("proposal", prompt)
+
+    def test_a_bad_order_workdir_at_turn_time_runs_read_only(self):
+        a = agent()
+        a.order_workdir = os.path.join(_TMP, "gone")
+        self.assertEqual(ask(a), [zb.READONLY])
+
+    def test_the_turn_runs_in_the_order_workdir_not_the_workdir(self):
+        bindir = os.path.join(_TMP, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        fake = os.path.join(bindir, "codex")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\ncat >/dev/null\npwd\n")
+        os.chmod(fake, 0o755)
+        a = agent(commands={"order": [fake, "exec", "-s", "workspace-write"]})
+        ok, reply, _ = a._run_program(zb.ORDER, "hi", ("stream", "general", "t"))[:3]
+        self.assertTrue(ok)
+        self.assertEqual(os.path.realpath(reply.strip()), os.path.realpath(ORDER_WD))
+        ok, reply, _ = a._run_program(zb.READONLY, "hi", ("stream", "general", "t"))[:3]
+        self.assertNotEqual(os.path.realpath(reply.strip() or "/"), os.path.realpath(ORDER_WD))
+
+
+class OrderWorkdirRules(unittest.TestCase):
+    def test_it_must_exist_be_absolute_and_not_a_symlink(self):
+        p = zb.order_workdir_problems
+        self.assertEqual(p("a", ORDER_WD), [])
+        self.assertTrue(any("exist" in x for x in p("a", os.path.join(_TMP, "missing"))))
+        self.assertTrue(any("absolute" in x for x in p("a", "rel/dir")))
+        link = os.path.join(_TMP, "link")
+        if not os.path.lexists(link):
+            os.symlink(ORDER_WD, link)
+        self.assertTrue(any("symlink" in x for x in p("a", link)))
+
+    def test_a_git_worktree_is_refused(self):
+        wt = os.path.join(_TMP, "worktree")
+        os.makedirs(wt, exist_ok=True)
+        with open(os.path.join(wt, ".git"), "w") as f:
+            f.write("gitdir: /somewhere/.git/worktrees/x\n")
+        self.assertTrue(any("worktree" in x for x in zb.order_workdir_problems("a", wt)))
+
+    def test_it_may_not_overlap_unsandboxed_folders(self):
+        inner = os.path.join(WORKDIR, "inner")
+        os.makedirs(inner, exist_ok=True)
+        self.assertTrue(zb.order_workdir_problems("a", inner, [WORKDIR]))       # inside the workdir
+        self.assertTrue(zb.order_workdir_problems("a", _TMP, [WORKDIR]))        # around it
+        self.assertTrue(zb.order_workdir_problems("a", os.path.expanduser("~/.ssh")))
+
+    def test_the_config_check_compares_every_agent(self):
+        other_wd = os.path.join(_TMP, "other-order")
+        os.makedirs(other_wd, exist_ok=True)
+        base = {"zuliprc": "x", "callsigns": ["S"], "commands": {"working": ["claude"], "readonly": ["claude"], "order": ORDER_CMD}}
+        cfg = {"owner_user_id": 8, "agents": {
+            "s": dict(base, workdir=WORKDIR, order_workdir=ORDER_WD),
+            "t": dict(base, callsigns=["T"], workdir=ORDER_WD, order_workdir=other_wd)}}
+        self.assertTrue(any("overlaps" in x for x in zb.validate_config(cfg)))
+        cfg["agents"]["t"]["workdir"] = os.path.join(_TMP, "t-work")
+        self.assertEqual([x for x in zb.validate_config(cfg) if "order_workdir" in x], [])
+
+    def test_two_agents_may_not_share_an_order_copy(self):
+        base = {"zuliprc": "x", "commands": {"working": ["claude"], "readonly": ["claude"], "order": ORDER_CMD}}
+        cfg = {"owner_user_id": 8, "agents": {
+            "s": dict(base, callsigns=["S"], workdir=os.path.join(_TMP, "s-work"), order_workdir=ORDER_WD),
+            "t": dict(base, callsigns=["T"], workdir=os.path.join(_TMP, "t-work"), order_workdir=ORDER_WD)}}
+        self.assertTrue(any("overlaps" in x for x in zb.validate_config(cfg)))
 
 
 class OrderEnvironment(unittest.TestCase):
@@ -572,13 +374,6 @@ class OrderEnvironment(unittest.TestCase):
             del os.environ["SSH_AUTH_SOCK"]
 
 
-class BoardZulip:
-    def __init__(self):
-        self.posts = []
-
-    def post_stream(self, channel, topic, text):
-        self.posts.append((channel, topic, text))
-        return 900 + len(self.posts)
 
 
 if __name__ == "__main__":
