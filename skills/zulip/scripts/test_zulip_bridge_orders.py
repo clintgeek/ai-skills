@@ -27,7 +27,7 @@ def sandbox_file(name="sandbox.json", **changes):
     box.update(changes)
     path = os.path.join(_TMP, name)
     with open(path, "w") as f:
-        json.dump({"sandbox": box}, f)
+        json.dump({"sandbox": box, "disableAllHooks": True}, f)
     return path
 
 
@@ -470,6 +470,7 @@ class ClaudeSandbox(unittest.TestCase):
             "proxy": {"network": {"allowedDomains": [], "httpProxyPort": 8080}},
             "allowread": {"filesystem": {"denyRead": ["~/.ssh"], "allowRead": ["~/.ssh"]}},
             "failopen": {"failIfUnavailable": False},
+            "null-domains": {"network": {"allowedDomains": None}},
         }
         for name, change in cases.items():
             path = sandbox_file(name + ".json", **change)
@@ -486,7 +487,7 @@ class ClaudeSandbox(unittest.TestCase):
                             "hooks-on": {"disableAllHooks": False}}.items():
             path = os.path.join(_TMP, name + ".json")
             with open(path, "w") as f:
-                json.dump(dict({"sandbox": box}, **extra), f)
+                json.dump(dict({"sandbox": box, "disableAllHooks": True}, **extra), f)
             with self.subTest(name):
                 self.assertTrue(self.problems(["--restricted", "--strict-mcp-config", "--settings", path]), name)
 
@@ -516,7 +517,8 @@ class GemmyRound4(unittest.TestCase):
     def test_flags_that_widen_or_run_outside_are_refused(self):
         mode = ["--permission-mode", "acceptEdits"]
         for extra in (["--mcp-config", "x.json"], ["--plugin-dir", "/p"], ["--setting-sources", "user"],
-                      ["--allow-dangerously-skip-permissions"], ["--add-dir=/home"], ["--agents", "{}"], ["--", "x"]):
+                      ["--allow-dangerously-skip-permissions"], ["--add-dir=/home"], ["--agents", "{}"], ["--", "x"],
+                      ["--allowedTools", "Write"], ["--allowed-tools=WebFetch"], ["--chrome"]):
             with self.subTest(extra[0]):
                 self.assertTrue(self.problems(mode + SAFE + extra), extra)
         self.assertTrue(self.problems(mode + ["--restricted", "--settings", SANDBOX]))   # no --strict-mcp-config
@@ -532,6 +534,18 @@ class GemmyRound4(unittest.TestCase):
         self.assertTrue(zb.order_workdir_problems("a", "~"))
         self.assertTrue(zb.order_workdir_problems("a", os.path.dirname(os.path.abspath(zb.__file__))))
         self.assertEqual(zb.order_workdir_problems("a", WORKDIR), [])
+        for inside in ("~/.config/zulip", "~/.ai/skills/other", "~/.claude/hooks"):   # inside, not only holding
+            with self.subTest(inside):
+                self.assertTrue(zb.order_workdir_problems("a", inside))
+        self.assertTrue(any("absolute" in p for p in zb.order_workdir_problems("a", "relative/dir")))
+        self.assertTrue(zb.order_workdir_problems("a", 7))
+
+    def test_hooks_must_be_switched_off(self):
+        path = os.path.join(_TMP, "nohooks.json")
+        with open(path, "w") as f:
+            json.dump({"sandbox": json.load(open(SANDBOX))["sandbox"]}, f)
+        mode = ["--permission-mode", "acceptEdits", "--restricted", "--strict-mcp-config"]
+        self.assertTrue(any("disableAllHooks" in p for p in self.problems(mode + ["--settings", path])))
 
     def test_no_workdir_means_no_order_turn(self):
         a = agent(workdir=None)

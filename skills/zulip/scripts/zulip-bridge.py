@@ -240,20 +240,9 @@ ORDER_SANDBOX_KEYS = {"enabled", "autoAllowBashIfSandboxed", "allowUnsandboxedCo
 ORDER_FS_KEYS = {"denyRead", "denyWrite"}
 ORDER_PERMISSION_KEYS = {"deny"}
 ORDER_CLAUDE_FLAGS_REFUSED = ("--add-dir", "--mcp-config", "--plugin-dir", "--setting-sources",
-                              "--allow-dangerously-skip-permissions", "--agents")
+                              "--allow-dangerously-skip-permissions", "--agents", "--allowedTools",
+                              "--allowed-tools", "--chrome")
 ORDER_PERMISSION_MODES = ("default", "acceptEdits")   # not auto: with a broken sandbox, Bash must still ask, and be refused
-
-
-def _flag_values(flat, names):
-    """Every value given to one of these flags, in either --flag value or --flag=value form."""
-    out = []
-    for i, p in enumerate(flat):
-        p = str(p)
-        if p in names:
-            out.append(str(flat[i + 1]) if i + 1 < len(flat) else "")
-        elif p.startswith(tuple(n + "=" for n in names)):
-            out.append(p.split("=", 1)[1])
-    return out
 
 
 def _inside(path, folder):
@@ -288,7 +277,7 @@ def claude_sandbox_problems(where, flat, workdir=None):
         return [f"{where} --settings must name a file, not inline JSON"]
     if not os.path.isabs(path):
         return [f"{where} --settings must be an absolute path: the bridge and the turn resolve relative ones differently"]
-    if workdir is not None and _inside(path, os.path.expanduser(workdir)):
+    if isinstance(workdir, str) and _inside(path, os.path.expanduser(workdir)):
         return [f"{where} --settings file is inside the agent's workdir, where an order turn could rewrite it"]
     try:
         with open(path) as f:
@@ -310,8 +299,8 @@ def claude_sandbox_problems(where, flat, workdir=None):
 
     conf = obj(conf, "the file")
     only(conf, ORDER_SETTINGS_KEYS, "the file")
-    if "disableAllHooks" in conf and conf["disableAllHooks"] is not True:
-        problems.append("disableAllHooks, if given, must be true")
+    if conf.get("disableAllHooks") is not True:
+        problems.append("disableAllHooks must be true")
     box = obj(conf.get("sandbox"), "sandbox")
     only(box, ORDER_SANDBOX_KEYS, "sandbox")
     if box.get("enabled") is not True:
@@ -323,7 +312,7 @@ def claude_sandbox_problems(where, flat, workdir=None):
     if "network" in box:
         net = obj(box["network"], "sandbox.network")
         only(net, {"allowedDomains"}, "sandbox.network")
-        if net.get("allowedDomains") not in (None, []):
+        if "allowedDomains" in net and net["allowedDomains"] != []:
             problems.append("sandbox.network.allowedDomains must be empty")
     if "filesystem" in box:
         fs = obj(box["filesystem"], "sandbox.filesystem")
@@ -337,15 +326,17 @@ def claude_sandbox_problems(where, flat, workdir=None):
 def order_workdir_problems(where, workdir):
     """An order turn writes inside its workdir. That must not be home (the default) or anything
     holding the bridge itself or its config: those run outside the sandbox later."""
-    if not workdir:
+    if not workdir or not isinstance(workdir, str):
         return [f"{where}: an agent with commands.order needs its own workdir (the default is home)"]
-    wd = os.path.expanduser(str(workdir))
+    wd = os.path.expanduser(workdir)
+    if not os.path.isabs(wd):
+        return [f"{where}.workdir must be an absolute path for order turns"]
     if os.path.realpath(wd) in (os.path.realpath(os.path.expanduser("~")), "/"):
         return [f"{where}.workdir may not be the home directory or / for order turns"]
-    for keep in (os.path.abspath(__file__), os.path.expanduser("~/.config"), os.path.expanduser("~/.ai"),
-                 os.path.expanduser("~/.claude")):
-        if _inside(keep, wd):
-            return [f"{where}.workdir holds {keep}, which runs or configures things outside the sandbox"]
+    for keep in (os.path.dirname(os.path.abspath(__file__)), os.path.expanduser("~/.config"),
+                 os.path.expanduser("~/.ai"), os.path.expanduser("~/.claude")):
+        if _inside(keep, wd) or _inside(wd, keep):
+            return [f"{where}.workdir overlaps {keep}, which runs or configures things outside the sandbox"]
     return []
 
 
