@@ -427,6 +427,17 @@ def order_command_problems(where, cmd, workdir=None):
             "and this agent stays read-only for teammates"]
 
 
+REPLY_WAKE_WINDOW = 2 * 3600   # a teammate's reply wakes the agent that asked it for this long
+# The bridge's own notices (an ack, a queue note, a failure, a limit, stop/resume) are not replies.
+_BRIDGE_NOTICE = re.compile(r"^[^\n:]{1,60}: (on it\.|queued behind |that turn failed|I have reached my limit|stopped\.|resumed\.)")
+
+
+def names_addressed(text, names):
+    """Which of `names` (lower-cased agent names) `text` addresses, by the callsign rule."""
+    words = own_words(text or "")
+    return {n for n in names if callsign_pattern([n]).search(words)}
+
+
 def hive_applies(verb, target, my_names, other_names):
     """Does a hive command from the owner apply to this agent?
 
@@ -1943,6 +1954,9 @@ class Agent:
         self.wake = threading.Condition()
         self.turn_times = []
         self.bot_turn_times = collections.defaultdict(list)
+        # conversation key -> {teammate name: when this agent's reply addressed them}. Their next
+        # real reply in that topic wakes this agent once, even if it does not name it.
+        self.asked = collections.defaultdict(dict)
         self.limit_told_at = 0
         self.child = None
         self.child_lock = threading.Lock()
@@ -2110,6 +2124,8 @@ class Agent:
                 self.handled.popitem(last=False)
         self.state.saw(self.name, mid)
         verdict = classify(msg, self.info, self.owner)
+        if verdict is None:
+            verdict = self._reply_to_ask(msg)
         if verdict and verdict["action"] == "hive":
             self._hive(verdict["verb"], msg)
             return verdict
@@ -2200,6 +2216,29 @@ class Agent:
             order = self.checked_approval(msg, now)
             if order is not None:
                 return WORKING, order
+        return None
+
+    def _reply_to_ask(self, msg):
+        """A teammate answering this agent's question in the same topic wakes it once,
+        though the answer does not name it: a reviewer's verdict must not wait for the
+        owner to pass it on. Only a delegator's channel message, not a bridge notice, from
+        a teammate this agent's own reply addressed in that topic within REPLY_WAKE_WINDOW.
+        The turn is a teammate's turn like any other (read-only, or an order turn)."""
+        if msg.get("type") != "stream" or msg.get("sender_id") not in self.info["delegators"]:
+            return None
+        if msg.get("sender_id") == self.info.get("user_id") or _BRIDGE_NOTICE.match(msg.get("content") or ""):
+            return None
+        key = conversation_key(msg)
+        asked = self.asked.get(key) or {}
+        now = self.clock()
+        sender = set(re.findall(r"[a-z0-9_-]+", str(msg.get("sender_full_name") or "").lower()))
+        for n, at in list(asked.items()):
+            if now - at > REPLY_WAKE_WINDOW:
+                asked.pop(n, None)
+            elif n in sender:
+                asked.pop(n, None)    # once per question
+                log(self.name, f"#{msg.get('id')} answers this agent's question to {n}; waking")
+                return {"action": "turn", "mode": READONLY, "from_owner": False}
         return None
 
     def _post_review(self, where, order, action):
@@ -2632,6 +2671,10 @@ class Agent:
             # After the waiting line has been taken off, so that line was still found last.
             text = text.rstrip() + "\n\n" + footer
         posted = self._post(last, text)
+        if posted and key[0] == "stream":
+            now = self.clock()
+            for n in names_addressed(text, self.info.get("other_names") or ()):
+                self.asked[key][n] = now
         if action in ("approve", "decline") and (order or {}).get("two_key_review"):
             self._post_review(last, order, action)
         if wait and isinstance(posted, int) and not isinstance(posted, bool):

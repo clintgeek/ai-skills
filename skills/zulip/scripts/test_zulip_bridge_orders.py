@@ -395,6 +395,52 @@ class OwnerOrderPrompt(unittest.TestCase):
         self.assertIn("=== The owner's order ===", prompt)
 
 
+class ReplyWake(unittest.TestCase):
+    """A teammate's answer to this agent's question wakes it, once, without naming it."""
+
+    def setup(self, reply="Manager: please review the branch"):
+        a = make_agent()
+        replies = [reply]
+
+        def runner(mode, prompt, key):
+            a.calls.append((mode, prompt, key))
+            return True, (replies.pop(0) if replies else "thanks"), None
+        a.runner = runner
+        real = a.zulip.reply
+        a.zulip.reply = lambda m, t: (real(m, t), {"id": 900 + len(a.zulip.posts)})[1]   # Zulip returns the new id
+        a.handle(msg(1, OWNER, "Qwen: get it reviewed", topic="t")); drain(a)
+        a.calls.clear()
+        return a
+
+    def answer(self, a, text="SHIP. Two nits.", mid=10, sender=MANAGER, topic="t", name="Bot Manager"):
+        m = msg(mid, sender, text, topic=topic)
+        m["sender_full_name"] = name
+        a.handle(m); drain(a)
+        return [c[0] for c in a.calls]
+
+    def test_the_asked_teammates_answer_wakes_the_asker_once(self):
+        a = self.setup()
+        self.assertEqual(len(self.answer(a)), 1)
+        self.assertEqual(len(self.answer(a, "and another thing", mid=11)), 1)   # only once
+
+    def test_the_bridge_ack_does_not_count(self):
+        a = self.setup()
+        self.assertEqual(self.answer(a, "Manager: on it."), [])
+        self.assertEqual(len(self.answer(a, "SHIP", mid=11)), 1)
+
+    def test_no_question_asked_means_no_wake(self):
+        a = self.setup(reply="done, nobody asked")
+        self.assertEqual(self.answer(a), [])
+
+    def test_another_topic_or_sender_or_too_late_does_not_wake(self):
+        a = self.setup()
+        self.assertEqual(self.answer(a, topic="elsewhere"), [])
+        self.assertEqual(self.answer(a, mid=11, sender=OTHER_BOT, name="Bot Manager"), [])
+        self.assertEqual(self.answer(a, mid=12, name="Some Alpha"), [])
+        a.test_clock.t += zb.REPLY_WAKE_WINDOW + 1
+        self.assertEqual(self.answer(a, mid=13), [])
+
+
 class OrderWorkdirRules(unittest.TestCase):
     def test_it_must_exist_be_absolute_and_not_a_symlink(self):
         p = zb.order_workdir_problems
