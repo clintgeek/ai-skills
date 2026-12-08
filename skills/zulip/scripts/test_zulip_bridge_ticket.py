@@ -346,5 +346,143 @@ class QueuedNote(unittest.TestCase):
         self.assertEqual(self.notes(a), [])
 
 
+class BoardPod:
+    def __init__(self, text="# Board\n\n## Doing\n- server: [doing] a: x\n"):
+        self.text = text
+
+    def board(self):
+        return self.text
+
+
+class BoardZulip:
+    def __init__(self):
+        self.posts, self.edits = [], []
+        self.next_id = 700
+        self.edit_error = None
+        self.post_error = None
+
+    def post_stream(self, channel, topic, text):
+        if self.post_error:
+            raise self.post_error
+        self.next_id += 1
+        self.posts.append((channel, topic, text, self.next_id))
+        return self.next_id
+
+    def edit(self, message_id, text):
+        if self.edit_error:
+            raise self.edit_error
+        self.edits.append((message_id, text))
+
+
+def http(code):
+    import urllib.error
+    return urllib.error.HTTPError("u", code, "x", {}, None)
+
+
+class BoardMessage(unittest.TestCase):
+    """Item 7b: one message in #agents > board, edited when the render changes."""
+
+    def board(self, pod=None):
+        state = zb.State(os.path.join(tempfile.mkdtemp(), "s.json"))
+        z = BoardZulip()
+        return zb.Board(pod or BoardPod(), z, state, "agents", "board"), z, state
+
+    def test_first_look_posts_then_nothing_until_it_changes(self):
+        b, z, state = self.board()
+        self.assertEqual(b.tick(), "posted")
+        self.assertEqual(z.posts[0][:2], ("agents", "board"))
+        self.assertEqual(b.tick(), "same")
+        self.assertEqual((len(z.posts), len(z.edits)), (1, 0))
+        b.pod.text += "- mac: [doing] b: y\n"
+        self.assertEqual(b.tick(), "edited")
+        self.assertEqual(z.edits, [(701, "# Board\n\n## Doing\n- server: [doing] a: x\n- mac: [doing] b: y")])
+        self.assertEqual(len(z.posts), 1)
+
+    def test_the_message_is_remembered_across_a_restart(self):
+        b, z, state = self.board()
+        b.tick()
+        again = zb.Board(BoardPod("# Board\n\n(no desks)\n"), z, zb.State(state.path), "agents", "board")
+        self.assertEqual(again.tick(), "edited")
+        self.assertEqual(len(z.posts), 1)
+
+    def test_a_deleted_message_is_posted_again(self):
+        b, z, state = self.board()
+        b.tick()
+        b.pod.text = "# Board\n\n(no desks)\n"
+        z.edit_error = http(400)
+        self.assertEqual(b.tick(), "posted")
+        self.assertEqual(state.board()["message_id"], 702)
+
+    def test_a_network_failure_never_posts_a_second_board(self):
+        b, z, state = self.board()
+        b.tick()
+        b.pod.text = "# Board\n\n(no desks)\n"
+        for err in (OSError("down"), http(502), http(429)):
+            z.edit_error = err
+            self.assertEqual(b.tick(), "skipped")
+        self.assertEqual(len(z.posts), 1)
+        z.edit_error = None
+        self.assertEqual(b.tick(), "edited")
+
+    def test_a_failed_post_is_tried_again_next_time(self):
+        b, z, state = self.board()
+        z.post_error = OSError("down")
+        self.assertEqual(b.tick(), "skipped")
+        z.post_error = None
+        self.assertEqual(b.tick(), "posted")
+
+    def test_no_render_changes_nothing(self):
+        b, z, state = self.board(BoardPod(None))
+        self.assertEqual(b.tick(), "skipped")
+        self.assertEqual((z.posts, z.edits, state.board()), ([], [], {}))
+
+    def test_the_render_is_made_safe_for_the_channel(self):
+        b, z, state = self.board(BoardPod("# Board\n\n- x: [doing] a: tell @**all** now\n" + "y" * 20000))
+        b.tick()
+        text = z.posts[0][2]
+        self.assertNotIn("@**all**", text)
+        self.assertLessEqual(len(text), zb.MAX_POST_CHARS)
+
+    def test_the_pod_tool_is_asked_to_render_only(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return type("Done", (), {"returncode": 0, "stdout": "# Board\n"})()
+        pod = zb.Pod({"tool": "/x/pod", "bridge": "server"}, run=run)
+        self.assertEqual(pod.board(), "# Board\n")
+        self.assertEqual(calls, [["/x/pod", "board", "--render"]])
+
+    def test_forever_survives_a_crash(self):
+        class Boom:
+            def board(self):
+                raise RuntimeError("bad")
+        naps = []
+
+        def sleep(n):
+            naps.append(n)
+            if len(naps) == 2:
+                raise KeyboardInterrupt
+        b = zb.Board(Boom(), BoardZulip(), zb.State(os.path.join(tempfile.mkdtemp(), "s.json")), "a", "b",
+                     every=60, sleep=sleep)
+        with self.assertRaises(KeyboardInterrupt):
+            b.forever()
+        self.assertEqual(naps, [60, 60])
+
+
+class BoardConfig(unittest.TestCase):
+    def cfg(self, board):
+        return {"agents": {"server": {}}, "pod": {"tool": "/x/pod", "bridge": "server", "board": board}}
+
+    def test_a_good_block_passes(self):
+        self.assertEqual(zb.validate_pod(self.cfg({"channel": "agents", "topic": "board", "as": "server"})), [])
+
+    def test_bad_blocks_are_named(self):
+        self.assertTrue(zb.validate_pod(self.cfg({"channel": "agents", "topic": "board", "as": "nobody"})))
+        self.assertTrue(zb.validate_pod(self.cfg({"channel": "", "topic": "board", "as": "server"})))
+        self.assertTrue(zb.validate_pod(self.cfg({"channel": "a", "topic": "b", "as": "server", "every": 1})))
+        self.assertTrue(zb.validate_pod(self.cfg("agents")))
+
+
 if __name__ == "__main__":
     unittest.main()

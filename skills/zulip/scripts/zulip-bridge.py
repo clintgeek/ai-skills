@@ -76,6 +76,7 @@ STATUS_VERSION = 1             # raised when the shape of the status answer chan
 POD_TIMEOUT = 10               # seconds one call to the team-knowledge tool may take
 POD_MARKERS = ("working", "never")   # a read-only turn never writes, so there is no "always"
 BRIEF_PREFIX = "~ "            # every line of a team briefing shown to an agent begins with this
+BOARD_EVERY = 60               # seconds between looks at the desks for the board message
 BRIEF_RESEND = 2 * 3600        # an unchanged briefing is sent again in full after this long
 SESSION_IDLE_RESET = 2 * 3600  # a conversation quiet this long starts a fresh session (the prompt cache is long gone)
 FOOTER_MIN_OUTPUT = 50         # output tokens a model must produce in a turn to be named in the footer
@@ -846,6 +847,19 @@ def validate_pod(cfg):
     t = pod.get("timeout", POD_TIMEOUT)
     if isinstance(t, bool) or not isinstance(t, (int, float)) or not 1 <= t <= 60:
         problems.append("pod.timeout must be between 1 and 60 seconds")
+    board = pod.get("board")
+    if board is not None:
+        if not isinstance(board, dict):
+            problems.append("pod.board must be an object with channel, topic and as")
+        else:
+            for f in ("channel", "topic"):
+                if not isinstance(board.get(f), str) or not board.get(f).strip():
+                    problems.append(f"pod.board.{f} must be a non-empty name")
+            if board.get("as") not in (cfg.get("agents") or {}):
+                problems.append("pod.board.as must name an agent in this config: the board posts as that agent")
+            e = board.get("every", BOARD_EVERY)
+            if isinstance(e, bool) or not isinstance(e, (int, float)) or not 10 <= e <= 3600:
+                problems.append("pod.board.every must be between 10 and 3600 seconds")
     taken = {}
     for name, member in members.items():
         if not isinstance(member, str) or not POD_NAME.fullmatch(member):
@@ -1045,10 +1059,68 @@ class Pod:
             return None
         return text, applied, len(refused)
 
+    def board(self):
+        """The board text over every desk, or None. Read-only: writes no file."""
+        out = self._call(["board", "--render"])
+        return out if out and out.strip() else None
+
     def attend(self, row):
         row = {k: v for k, v in row.items() if v is not None}
         row["bridge_started"] = self.started
         self._call(["attend", "--bridge", self.bridge], stdin=json.dumps(row))
+
+
+class Board:
+    """One message in a set channel and topic, holding the desks as the pod tool
+    renders them (item 7 of the bridge ticket). The desks are the only truth; this
+    only shows them. The message is edited when the render changes, and posted again
+    only if Zulip says the old one is gone, never on a network hiccup."""
+
+    def __init__(self, pod, zulip, state, channel, topic, every=BOARD_EVERY, sleep=time.sleep):
+        self.pod, self.zulip, self.state = pod, zulip, state
+        self.channel, self.topic, self.every, self.sleep = channel, topic, every, sleep
+
+    def tick(self):
+        """Returns "posted", "edited", "same" or "skipped"."""
+        text = self.pod.board()
+        if not text:
+            return "skipped"
+        text = clip(quiet(text.rstrip("\n")))
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        rec = self.state.board()
+        if rec.get("hash") == digest and rec.get("message_id"):
+            return "same"
+        mid = rec.get("message_id")
+        if mid:
+            try:
+                self.zulip.edit(mid, text)
+                self.state.set_board(mid, digest)
+                return "edited"
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    log("board: edit refused", e.code, "- trying again later")
+                    return "skipped"
+                log("board: the old message is gone; posting a new one")
+            except Exception as e:
+                log("board: could not edit:", type(e).__name__, "- trying again later")
+                return "skipped"
+        try:
+            mid = self.zulip.post_stream(self.channel, self.topic, text)
+        except Exception as e:
+            log("board: could not post:", type(e).__name__)
+            return "skipped"
+        if isinstance(mid, int) and not isinstance(mid, bool):
+            self.state.set_board(mid, digest)
+            return "posted"
+        return "skipped"
+
+    def forever(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as e:   # the board must never take the bridge down
+                log("board:", type(e).__name__)
+            self.sleep(self.every)
 
 
 class Zulip:
@@ -1306,6 +1378,16 @@ class State:
         """The last message id this conversation's session has taken a turn on, or None."""
         with self.lock:
             return (self.data.get("session_upto", {}).get(name) or {}).get("|".join(key))
+
+    def board(self):
+        with self.lock:
+            got = self.data.get("board")
+            return dict(got) if isinstance(got, dict) else {}
+
+    def set_board(self, message_id, digest):
+        with self.lock:
+            self.data["board"] = {"message_id": message_id, "hash": digest}
+            self._save()
 
     def session_used(self, name, key):
         """When this conversation's session last ran a turn, or None if not recorded."""
@@ -2286,6 +2368,12 @@ def main():
             threading.Thread(target=a.refresh_forever, name=f"{a.name}-usage-timer", daemon=True).start()
     if cfg.get("status") is not None:
         start_status(cfg["status"], agents)
+    board_conf = (cfg.get("pod") or {}).get("board")
+    poster = next((a for a in agents if board_conf and a.name == board_conf.get("as")), None)
+    if poster is not None:
+        board = Board(pod, poster.zulip, state, board_conf["channel"], board_conf["topic"],
+                      every=board_conf.get("every", BOARD_EVERY))
+        threading.Thread(target=board.forever, name="board", daemon=True).start()
     log("zulip-bridge running:", ", ".join(names))
     while True:
         time.sleep(3600)
