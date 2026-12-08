@@ -66,7 +66,7 @@ WORK_ORDER_MAX_DAYS = 30       # ... and never longer than this
 # the tools, an agent gets no order turns at all (its config is refused).
 ORDER_DENY_CLAUDE = ("Bash(git push:*)", "Bash(docker:*)", "Bash(systemctl:*)", "Bash(ssh:*)",
                      "Bash(scp:*)", "Bash(rsync:*)", "Bash(sudo:*)", "Bash(rm:*)")
-ORDER_BYPASS = ("--dangerously-skip-permissions", "bypassPermissions", "danger-full-access",
+ORDER_BYPASS = ("--dangerously-skip-permissions", "dangerously-skip-permissions", "bypassPermissions", "danger-full-access",
                 "--dangerously-bypass-approvals-and-sandbox", "--yolo")
 YOLO_TIMEOUT = 300             # seconds; a yolo turn is short on purpose
 STANDING_MAX_AGE = 30 * 24 * 3600
@@ -231,56 +231,125 @@ def _flag_values(flat, names):
     return out
 
 
-def claude_sandbox_problems(where, flat):
+# The order sandbox file is checked against an allowlist, not a blocklist: Claude Code has
+# keys that run commands outside the sandbox (hooks, env, MCP servers, helper commands),
+# and new ones arrive with new versions (Gemmy round 4).
+ORDER_SETTINGS_KEYS = {"sandbox", "permissions", "disableAllHooks"}
+ORDER_SANDBOX_KEYS = {"enabled", "autoAllowBashIfSandboxed", "allowUnsandboxedCommands", "network", "filesystem",
+                      "failIfUnavailable"}
+ORDER_FS_KEYS = {"denyRead", "denyWrite"}
+ORDER_PERMISSION_KEYS = {"deny"}
+ORDER_CLAUDE_FLAGS_REFUSED = ("--add-dir", "--mcp-config", "--plugin-dir", "--setting-sources",
+                              "--allow-dangerously-skip-permissions", "--agents")
+ORDER_PERMISSION_MODES = ("default", "acceptEdits")   # not auto: with a broken sandbox, Bash must still ask, and be refused
+
+
+def _flag_values(flat, names):
+    """Every value given to one of these flags, in either --flag value or --flag=value form."""
+    out = []
+    for i, p in enumerate(flat):
+        p = str(p)
+        if p in names:
+            out.append(str(flat[i + 1]) if i + 1 < len(flat) else "")
+        elif p.startswith(tuple(n + "=" for n in names)):
+            out.append(p.split("=", 1)[1])
+    return out
+
+
+def _inside(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def claude_sandbox_problems(where, flat, workdir=None):
     """A Claude order turn must run Bash in Claude Code's own sandbox, with nothing able to widen
     it: a deny list matches only how a command starts, and `sh -c` walks round it (#1066).
     Tested on this box 2026-12-07: user settings carried additionalDirectories that made the
     home directory writable inside the sandbox, hence --restricted."""
-    if "--restricted" not in [str(p) for p in flat]:
+    if "--" in [str(p) for p in flat]:
+        return [f"{where} may not carry a bare --: flags after it would not be what they seem"]
+    args = [str(p) for p in flat]
+    if "--restricted" not in args:
         return [f"{where} must carry --restricted, so user, project and local settings cannot widen the sandbox"]
-    if _flag_values(flat, ("--add-dir",)):
-        return [f"{where} may not carry --add-dir: it widens what the turn may write"]
+    if "--strict-mcp-config" not in args:
+        return [f"{where} must carry --strict-mcp-config: MCP servers run outside the sandbox"]
+    refused = [f for f in ORDER_CLAUDE_FLAGS_REFUSED if _flag_values(flat, (f,)) or f in args]
+    if refused:
+        return [f"{where} may not carry {', '.join(refused)}: each widens the turn or runs code outside the sandbox"]
+    modes = _flag_values(flat, ("--permission-mode",))
+    if len(modes) != 1 or modes[0] not in ORDER_PERMISSION_MODES:
+        return [f"{where} must give --permission-mode once, as {' or '.join(ORDER_PERMISSION_MODES)}: "
+                "if the sandbox fails to start, Bash must still need a permission nobody can grant"]
     files = _flag_values(flat, ("--settings",))
     if len(files) != 1:
         return [f"{where} must give --settings once, naming the sandbox settings file"]
-    path = os.path.expanduser(files[0])
-    if files[0].lstrip().startswith("{") or "{" in files[0]:
+    path = files[0]
+    if "{" in path:
         return [f"{where} --settings must name a file, not inline JSON"]
+    if not os.path.isabs(path):
+        return [f"{where} --settings must be an absolute path: the bridge and the turn resolve relative ones differently"]
+    if workdir is not None and _inside(path, os.path.expanduser(workdir)):
+        return [f"{where} --settings file is inside the agent's workdir, where an order turn could rewrite it"]
     try:
         with open(path) as f:
             conf = json.load(f)
     except (OSError, ValueError) as e:
-        return [f"{where} --settings file {files[0]} cannot be read as JSON ({e.__class__.__name__})"]
-    if not isinstance(conf, dict):
-        return [f"{where} --settings file must hold a JSON object"]
-    box = conf.get("sandbox")
+        return [f"{where} --settings file {path} cannot be read as JSON ({e.__class__.__name__})"]
+
     problems = []
-    if not isinstance(box, dict) or box.get("enabled") is not True:
+    def obj(value, label):
+        if not isinstance(value, dict):
+            problems.append(f"{label} must be an object")
+            return {}
+        return value
+
+    def only(d, keys, label):
+        extra = sorted(set(d) - keys)
+        if extra:
+            problems.append(f"{label} may hold only {', '.join(sorted(keys))}; not {', '.join(extra)}")
+
+    conf = obj(conf, "the file")
+    only(conf, ORDER_SETTINGS_KEYS, "the file")
+    if "disableAllHooks" in conf and conf["disableAllHooks"] is not True:
+        problems.append("disableAllHooks, if given, must be true")
+    box = obj(conf.get("sandbox"), "sandbox")
+    only(box, ORDER_SANDBOX_KEYS, "sandbox")
+    if box.get("enabled") is not True:
         problems.append("sandbox.enabled must be true")
-        box = box if isinstance(box, dict) else {}
     if box.get("allowUnsandboxedCommands") is not False:
         problems.append("sandbox.allowUnsandboxedCommands must be false")
-    net = box.get("network") or {}
-    if not isinstance(net, dict):
-        problems.append("sandbox.network must be an object")
-        net = {}
-    if net.get("allowedDomains"):
-        problems.append("sandbox.network.allowedDomains must be empty")
-    for k in ("allowUnixSockets", "allowAllUnixSockets", "allowLocalBinding"):
-        if net.get(k):
-            problems.append(f"sandbox.network.{k} must be unset")
-    fs = box.get("filesystem") or {}
-    if isinstance(fs, dict) and fs.get("allowWrite"):
-        problems.append("sandbox.filesystem.allowWrite must be unset")
-    if box.get("excludedCommands"):
-        problems.append("sandbox.excludedCommands must be unset: those run outside the sandbox")
-    perms = conf.get("permissions") or {}
-    if isinstance(perms, dict) and (perms.get("additionalDirectories") or perms.get("defaultMode") == "bypassPermissions"):
-        problems.append("permissions may not add directories or bypass permissions")
-    return [f"{where} settings {files[0]}: {p}" for p in problems]
+    if "failIfUnavailable" in box and box["failIfUnavailable"] is not True:
+        problems.append("sandbox.failIfUnavailable, if given, must be true")
+    if "network" in box:
+        net = obj(box["network"], "sandbox.network")
+        only(net, {"allowedDomains"}, "sandbox.network")
+        if net.get("allowedDomains") not in (None, []):
+            problems.append("sandbox.network.allowedDomains must be empty")
+    if "filesystem" in box:
+        fs = obj(box["filesystem"], "sandbox.filesystem")
+        only(fs, ORDER_FS_KEYS, "sandbox.filesystem")
+    if "permissions" in conf:
+        perms = obj(conf["permissions"], "permissions")
+        only(perms, ORDER_PERMISSION_KEYS, "permissions")
+    return [f"{where} settings {path}: {p}" for p in problems]
 
 
-def order_command_problems(where, cmd):
+def order_workdir_problems(where, workdir):
+    """An order turn writes inside its workdir. That must not be home (the default) or anything
+    holding the bridge itself or its config: those run outside the sandbox later."""
+    if not workdir:
+        return [f"{where}: an agent with commands.order needs its own workdir (the default is home)"]
+    wd = os.path.expanduser(str(workdir))
+    if os.path.realpath(wd) in (os.path.realpath(os.path.expanduser("~")), "/"):
+        return [f"{where}.workdir may not be the home directory or / for order turns"]
+    for keep in (os.path.abspath(__file__), os.path.expanduser("~/.config"), os.path.expanduser("~/.ai"),
+                 os.path.expanduser("~/.claude")):
+        if _inside(keep, wd):
+            return [f"{where}.workdir holds {keep}, which runs or configures things outside the sandbox"]
+    return []
+
+
+def order_command_problems(where, cmd, workdir=None):
     """Why this order command does not block risky tools, as a list (empty = it does)."""
     if not isinstance(cmd, list) or not cmd or not all(isinstance(p, (str, list)) for p in cmd):
         return [f"{where} must be a command list"]
@@ -314,7 +383,7 @@ def order_command_problems(where, cmd):
         missing = [d for d in ORDER_DENY_CLAUDE if d not in denied]
         if missing:
             return [f"{where} must deny these tools with --disallowedTools: " + ", ".join(missing or ORDER_DENY_CLAUDE)]
-        return claude_sandbox_problems(where, flat)
+        return claude_sandbox_problems(where, flat, workdir)
     if prog == "codex":
         sandbox = []
         for i, p in enumerate(flat):
@@ -969,7 +1038,8 @@ def validate_config(cfg):
             if not isinstance(cmds.get(mode), list) or not cmds.get(mode):
                 problems.append(f"{where}.commands.{mode} must be a command list")
         if ORDER in cmds:
-            problems += order_command_problems(f"{where}.commands.order", cmds[ORDER])
+            problems += order_command_problems(f"{where}.commands.order", cmds[ORDER], a.get("workdir"))
+            problems += order_workdir_problems(where, a.get("workdir"))
         if YOLO in cmds and (not isinstance(cmds[YOLO], list) or not cmds[YOLO]):
             problems.append(f"{where}.commands.yolo must be a command list")
         problems += validate_two_key(cfg, name, a, cmds, user_id)
@@ -1123,7 +1193,7 @@ def validate_two_key(cfg, name, a, cmds, user_id):
     by anyone but the agent: refuse to start rather than run half-guarded."""
     where = f"agents.{name}"
     out = []
-    for label in ("working_env", "yolo_env"):
+    for label in ("working_env", "yolo_env", "order_env"):
         bad = _env_problem(where, label, a.get(label))
         if bad:
             out.append(bad)
@@ -2023,8 +2093,12 @@ class Agent:
             # Checked again here: an order closed, expired or stopped while this waited is gone.
             found = [self.work_order_for(m, now) for m in batch]
             order = found[-1] if all(found) else None
-            problems = order_command_problems("commands.order", (self.conf.get("commands") or {}).get(ORDER))
-            if order is not None and problems:
+            problems = []
+            if order is not None:
+                problems = (order_command_problems("commands.order", (self.conf.get("commands") or {}).get(ORDER),
+                                                   self.conf.get("workdir"))
+                            + order_workdir_problems("agent", self.conf.get("workdir")))
+            if problems:
                 # The settings file may have changed since start-up: check it again every turn.
                 log(self.name, "order command no longer safe, turn runs read-only: " + "; ".join(problems))
                 order = None
