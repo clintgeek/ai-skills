@@ -796,9 +796,10 @@ class PromptAsAnArgument(unittest.TestCase):
 
     def test_a_prompt_too_large_for_an_argument_loses_its_background_first(self):
         a = self.agent("import sys; print('bg' if 'old chatter' in sys.argv[1] else 'no-bg', len(sys.argv[1]) < 100000)")
-        a.zulip.thread = [msg(i, OTHER_BOT, "old chatter " + "x" * 9000, topic="t") for i in range(1, 30)]
-        a.background = 29
-        a.handle(msg(50, OWNER, "Qwen: time the build", topic="t")); drain(a)
+        # Each earlier message is cut to BACKGROUND_CHARS, so it takes many of them to overflow.
+        a.zulip.thread = [msg(i, OTHER_BOT, "old chatter " + "x" * 9000, topic="t") for i in range(1, 120)]
+        a.background = 119
+        a.handle(msg(150, OWNER, "Qwen: time the build", topic="t")); drain(a)
         self.assertEqual(a.zulip.posts[-1][1], "no-bg True")
 
     def test_small_background_is_kept(self):

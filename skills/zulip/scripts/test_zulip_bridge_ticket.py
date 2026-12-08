@@ -1,0 +1,350 @@
+"""Tests for the heartbeat + housekeeping ticket (#agents > zulip-bridge, #989/#1004).
+
+Run: python3 test_zulip_bridge_ticket.py
+"""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_zulip_bridge as tb  # noqa: E402  (shares its loaded bridge module and helpers)
+
+zb, msg, drain, make_agent, OWNER = tb.zb, tb.msg, tb.drain, tb.make_agent, tb.OWNER
+
+
+def usage(**models):
+    return json.dumps({"result": "the answer", "session_id": "s1",
+                       "modelUsage": {m: {"outputTokens": n, "canonicalModel": m} for m, n in models.items()}})
+
+
+class ModelFooter(unittest.TestCase):
+    """Item 6: the bridge, not the agent, names a model other than the default (Chef, #982)."""
+
+    def test_only_the_default_model_gets_no_footer(self):
+        self.assertEqual(zb.model_footer(usage(**{"claude-opus-5-5": 900}), "claude-opus-5-5"), "")
+
+    def test_a_fable_sub_agent_is_named(self):
+        out = usage(**{"claude-opus-5-5": 900, "claude-fable-5-2": 4000})
+        self.assertEqual(zb.model_footer(out, "claude-opus-5-5"), "— also ran on: claude-fable-5-2")
+
+    def test_harness_background_calls_are_not_named(self):
+        out = usage(**{"claude-opus-5-5": 900, "claude-haiku-5-5": 3000})
+        self.assertEqual(zb.model_footer(out, "claude-opus-5-5"), "")
+
+    def test_a_model_that_did_almost_nothing_is_not_named(self):
+        out = usage(**{"claude-opus-5-5": 900, "claude-sonnet-5-5": 10})
+        self.assertEqual(zb.model_footer(out, "claude-opus-5-5"), "")
+
+    def test_a_fallback_that_replaced_the_default_is_named(self):
+        self.assertEqual(zb.model_footer(usage(**{"claude-sonnet-5-5": 700}), "claude-opus-5-5"),
+                         "— also ran on: claude-sonnet-5-5")
+
+    def test_no_model_asked_for_or_no_report_means_no_footer(self):
+        self.assertEqual(zb.model_footer(usage(**{"claude-fable-5-2": 700}), None), "")
+        self.assertEqual(zb.model_footer("not json", "claude-opus-5-5"), "")
+        self.assertEqual(zb.model_footer(json.dumps({"result": "x"}), "claude-opus-5-5"), "")
+
+    def test_command_model(self):
+        self.assertEqual(zb.command_model(["claude", "-p", "--model", "claude-opus-5-5"]), "claude-opus-5-5")
+        self.assertEqual(zb.command_model(["agy", "--model=gemini-x"]), "gemini-x")
+        self.assertIsNone(zb.command_model(["claude", "-p"]))
+
+    def _real(self, models, reply="the answer"):
+        body = json.dumps({"result": reply, "session_id": "s1",
+                           "modelUsage": {m: {"outputTokens": n} for m, n in models.items()}})
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            f.write(body)   # a file: braces in a command template are placeholders
+        prog = f"import sys; sys.stdin.read(); sys.stdout.write(open({path!r}).read())"
+        a = make_agent(runner=None, workdir=tempfile.mkdtemp(), output="json",
+                       json_keys={"reply": "result", "session": "session_id"},
+                       commands={"working": [sys.executable, "-c", prog, "--model", "claude-opus-5-5"],
+                                 "readonly": ["false"]})
+        a.runner = a._run_program
+        return a
+
+    def test_footer_is_posted_through_the_real_runner(self):
+        a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 2000})
+        a.handle(msg(1, OWNER, "Qwen: design it")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "the answer\n\n— also ran on: claude-fable-5-2")
+
+    def test_no_footer_through_the_real_runner_on_the_default(self):
+        a = self._real({"claude-opus-5-5": 900})
+        a.handle(msg(1, OWNER, "Qwen: plain")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "the answer")
+
+    def test_an_agent_cannot_forge_or_hide_it(self):
+        a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 2000}, reply="done")
+        a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
+        self.assertTrue(a.zulip.posts[-1][1].endswith("— also ran on: claude-fable-5-2"))
+
+    def test_the_footer_goes_below_a_waiting_line_that_was_taken_off(self):
+        a = tb.wait_agent()
+        a.runner = lambda mode, prompt, key: (True, tb.MARKED, None, "— also ran on: claude-fable-5-2")
+        a.handle(msg(1, OWNER, "Qwen: migrate?")); drain(a)
+        posted = a.zulip.posts[-1][1]
+        self.assertNotIn("[waiting-on-owner", posted)
+        self.assertTrue(posted.endswith("— also ran on: claude-fable-5-2"))
+        self.assertEqual(len(tb.waits(a)), 1)
+
+
+KEY = ("stream", "general", "chat")
+ECHO_ARGS = "import sys; open(sys.argv[1],'w').write('args ' + ' '.join(sys.argv[2:]))"
+
+
+class FreshSessionAfterAQuietGap(unittest.TestCase):
+    """Item 4: a conversation quiet for longer than session_idle_reset starts a new session."""
+
+    def agent(self, **conf):
+        a = make_agent(runner=None, workdir=tempfile.mkdtemp(), output="file", commands={
+            "working": [sys.executable, "-c", ECHO_ARGS, "{out}", ["--resume", "{session}"]], "readonly": ["false"]},
+            **conf)
+        a.runner = a._run_program
+        return a
+
+    def turn(self, a, mid):
+        a.handle(msg(mid, OWNER, "Qwen: go")); drain(a)
+        return a.zulip.posts[-1][1]
+
+    def test_a_recent_session_is_resumed(self):
+        a = self.agent()
+        a.state.set_session("qwen", KEY, "abc", when=a.test_clock() - 3600)
+        self.assertEqual(self.turn(a, 1), "args --resume abc")
+
+    def test_a_session_quiet_past_the_limit_is_not_resumed(self):
+        a = self.agent()
+        a.state.set_session("qwen", KEY, "abc", when=a.test_clock() - 3 * 3600)
+        self.assertEqual(self.turn(a, 1), "args")
+        self.assertIsNone(a.state.session("qwen", KEY))
+
+    def test_the_limit_comes_from_the_config_and_zero_switches_it_off(self):
+        a = self.agent(session_idle_reset=600)
+        a.state.set_session("qwen", KEY, "abc", when=a.test_clock() - 900)
+        self.assertEqual(self.turn(a, 1), "args")
+        b = self.agent(session_idle_reset=0)
+        b.state.set_session("qwen", KEY, "abc", when=b.test_clock() - 30 * 24 * 3600)
+        self.assertEqual(self.turn(b, 1), "args --resume abc")
+
+    def test_a_session_recorded_before_the_rule_is_kept(self):
+        a = self.agent()
+        a.state.set_session("qwen", KEY, "abc")      # no time: written by the old bridge
+        self.assertEqual(self.turn(a, 1), "args --resume abc")
+
+    def test_each_turn_restarts_the_quiet_clock(self):
+        sessions = iter(["s1", "s1", "s1"])
+        a = make_agent(runner=lambda mode, prompt, key: (True, "ok", next(sessions)), session_idle_reset=600)
+        for i, gap in enumerate([0, 500, 500], start=1):
+            a.test_clock.t += gap
+            a.handle(msg(i, OWNER, "Qwen: go")); drain(a)
+            self.assertEqual(a.state.session("qwen", KEY), "s1")   # 1000 s in all, never 600 at once
+
+    def test_the_full_briefing_goes_to_the_fresh_session(self):
+        import test_zulip_bridge_pod as tp
+        seen = []
+        a = tp.pod_agent(commands=tp.RESUMING, runner=tp.replying("ok", session="s1", seen=seen),
+                         session_idle_reset=600)
+        a.handle(msg(1, OWNER, "Qwen: one")); drain(a)
+        a.test_clock.t += 300
+        a.handle(msg(2, OWNER, "Qwen: two")); drain(a)
+        a.test_clock.t += 900
+        a.handle(msg(3, OWNER, "Qwen: three")); drain(a)
+        self.assertIn(zb.BRIEF_PREFIX + zb.BRIEF_UNCHANGED, seen[1][1])     # inside the gap: one line
+        self.assertIn(zb.BRIEF_PREFIX + "== Team ==", seen[2][1])           # after it: in full
+
+
+class ShorterHistory(unittest.TestCase):
+    """Item 3: fewer earlier messages, each cut, and none a resumed session already holds."""
+
+    def agent(self, session=None):
+        seen = []
+
+        def runner(mode, prompt, key):
+            seen.append(prompt)
+            return True, "ok", session
+        a = make_agent(runner=runner, commands={"working": ["prog", ["--resume", "{session}"]],
+                                                "readonly": ["prog", ["--resume", "{session}"]]})
+        return a, seen
+
+    def test_five_earlier_messages_by_default(self):
+        a, seen = self.agent()
+        a.zulip.thread = [msg(i, tb.OTHER_BOT, f"earlier-{i}") for i in range(1, 20)]
+        a.handle(msg(30, OWNER, "Qwen: go")); drain(a)
+        shown = [i for i in range(1, 20) if f"earlier-{i}\n" in seen[0]]
+        self.assertEqual(shown, [15, 16, 17, 18, 19])
+
+    def test_a_long_earlier_message_is_cut_and_says_where_the_rest_is(self):
+        a, seen = self.agent()
+        a.zulip.thread = [msg(1, tb.OTHER_BOT, "start " + "y" * 5000 + " TAIL")]
+        a.handle(msg(30, OWNER, "Qwen: go")); drain(a)
+        self.assertNotIn("TAIL", seen[0])
+        self.assertIn("message #1 has the rest", seen[0])
+        self.assertIn("sha:" + zb.proposal_hash("start " + "y" * 5000 + " TAIL"), seen[0])
+
+    def test_the_message_that_started_the_turn_is_never_cut(self):
+        a, seen = self.agent()
+        a.handle(msg(30, OWNER, "Qwen: " + "z" * 5000 + " END")); drain(a)
+        self.assertIn(" END", seen[0])
+
+    def test_a_resumed_session_sees_only_what_came_after_its_last_turn(self):
+        a, seen = self.agent(session="s1")
+        a.zulip.thread = [msg(i, tb.OTHER_BOT, f"earlier-{i}") for i in range(1, 10)]
+        a.handle(msg(10, OWNER, "Qwen: first")); drain(a)
+        self.assertIn("earlier-9\n", seen[0])
+        a.zulip.thread += [msg(10, OWNER, "Qwen: first"), msg(11, tb.OTHER_BOT, "fresh-11"), msg(12, tb.OTHER_BOT, "fresh-12")]
+        a.handle(msg(13, OWNER, "Qwen: second")); drain(a)
+        self.assertIn("fresh-11", seen[1])
+        self.assertIn("fresh-12", seen[1])
+        self.assertNotIn("earlier-9\n", seen[1])
+        self.assertNotIn("Qwen: first", seen[1])
+        self.assertLess(len(seen[1]), len(seen[0]) + 200)
+
+    def test_a_new_session_gets_the_background_again(self):
+        sessions = iter(["s1", "s2", "s2"])
+        seen = []
+        a = make_agent(runner=lambda mode, prompt, key: (seen.append(prompt) or True, "ok", next(sessions)),
+                       commands={"working": ["prog", ["--resume", "{session}"]], "readonly": ["prog"]})
+        a.zulip.thread = [msg(i, tb.OTHER_BOT, f"earlier-{i}") for i in range(1, 10)]
+        a.handle(msg(10, OWNER, "Qwen: one")); drain(a)
+        a.handle(msg(11, OWNER, "Qwen: two")); drain(a)      # resumed s1; the program came back with s2
+        a.handle(msg(12, OWNER, "Qwen: three")); drain(a)    # s2 has seen nothing before #11's turn
+        self.assertNotIn("earlier-9\n", seen[1])
+        self.assertIn("earlier-9\n", seen[2])
+
+    def test_without_resume_the_background_is_shown(self):
+        seen = []
+        a = make_agent(runner=lambda mode, prompt, key: (seen.append(prompt) or True, "ok", "s1"),
+                       commands={"working": ["prog"], "readonly": ["prog"]})
+        a.zulip.thread = [msg(i, tb.OTHER_BOT, f"earlier-{i}") for i in range(1, 10)]
+        a.handle(msg(10, OWNER, "Qwen: one")); drain(a)
+        a.handle(msg(11, OWNER, "Qwen: two")); drain(a)
+        self.assertIn("earlier-9\n", seen[1])
+
+
+class EditingZulip(tb.IdZulip):
+    def __init__(self):
+        super().__init__()
+        self.edits = []
+
+    def edit(self, message_id, text):
+        self.edits.append((message_id, text, time.monotonic()))
+        return {"result": "success"}
+
+
+class ProgressOnALongTurn(unittest.TestCase):
+    """Item 1: a long turn edits its own "on it" line; it never posts more, and stops with the turn."""
+
+    def agent(self, runner):
+        a = make_agent(runner=runner, progress_every=0.1)
+        a.zulip = EditingZulip()
+        return a
+
+    def test_a_long_turn_edits_the_ack_and_posts_nothing_new(self):
+        a = self.agent(lambda mode, prompt, key: (time.sleep(0.45), (True, "done", None))[1])
+        a.handle(msg(1, OWNER, "Qwen: long job")); drain(a)
+        texts = [t for _, t in a.zulip.posts]
+        self.assertEqual(texts, ["Qwen: on it.", "done"])
+        self.assertGreaterEqual(len(a.zulip.edits), 2)
+        ack_id = a.zulip.next_id - 1
+        self.assertTrue(all(mid == ack_id for mid, _, _ in a.zulip.edits))
+        self.assertTrue(all("so far" in t for _, t, _ in a.zulip.edits))
+
+    def test_no_edit_after_the_turn_ends(self):
+        a = self.agent(lambda mode, prompt, key: (time.sleep(0.25), (True, "done", None))[1])
+        a.handle(msg(1, OWNER, "Qwen: job")); drain(a)
+        ended = time.monotonic()
+        n = len(a.zulip.edits)
+        time.sleep(0.35)
+        self.assertEqual(len(a.zulip.edits), n)
+        self.assertTrue(all(when <= ended for _, _, when in a.zulip.edits))
+
+    def test_no_edit_after_the_stop_word(self):
+        box = {}
+
+        def runner(mode, prompt, key):
+            time.sleep(0.25)
+            box["stopped"] = time.monotonic()
+            box["agent"].state.set_stopped_at("qwen", 123.0)     # what hive stop records
+            time.sleep(0.4)
+            return True, "done", None
+        a = self.agent(runner)
+        box["agent"] = a
+        a.handle(msg(1, OWNER, "Qwen: job")); drain(a)
+        late = [w for _, _, w in a.zulip.edits if w > box["stopped"] + 0.02]
+        self.assertEqual(late, [])
+
+    def test_a_short_turn_is_never_edited(self):
+        a = self.agent(lambda mode, prompt, key: (True, "quick", None))
+        a.handle(msg(1, OWNER, "Qwen: quick")); drain(a)
+        time.sleep(0.3)
+        self.assertEqual(a.zulip.edits, [])
+        self.assertEqual([t for _, t in a.zulip.posts], ["quick"])
+
+
+class QueuedNote(unittest.TestCase):
+    """Item 2: a message that waits behind a turn in another conversation is told so, once."""
+
+    def busy(self):
+        a = make_agent()
+        a.handle(msg(1, OWNER, "Qwen: long job")); got = a.take_batch()   # now running in general > chat
+        return a, got
+
+    def notes(self, a):
+        return [(mid, t) for mid, t in a.zulip.posts if "queued behind" in t]
+
+    def test_two_messages_elsewhere_get_one_note(self):
+        a, got = self.busy()
+        a.handle(msg(2, OWNER, "Qwen: also this", topic="other"))
+        a.handle(msg(3, OWNER, "Qwen: and this", topic="other"))
+        self.assertEqual(self.notes(a), [(2, "Qwen: queued behind a turn in #general > chat; I'll get to it.")])
+        a.run_turn(*got); drain(a)
+        self.assertEqual(len(a.calls), 2)          # both answered, in one batch
+
+    def test_the_same_conversation_gets_no_note(self):
+        a, got = self.busy()
+        a.handle(msg(2, OWNER, "Qwen: one more thing"))
+        self.assertEqual(self.notes(a), [])
+
+    def test_no_note_when_nothing_is_running(self):
+        a = make_agent()
+        a.handle(msg(1, OWNER, "Qwen: hi", topic="other"))
+        self.assertEqual(self.notes(a), [])
+
+    def test_a_direct_message_turn_is_not_named(self):
+        a = make_agent()
+        a.handle(msg(1, OWNER, "Qwen: private", dm=True)); a.take_batch()
+        a.handle(msg(2, OWNER, "Qwen: public", topic="other"))
+        self.assertEqual(self.notes(a), [(2, "Qwen: queued behind a turn in a direct message; I'll get to it.")])
+
+    def test_told_again_only_after_its_batch_was_taken(self):
+        a, got = self.busy()
+        a.handle(msg(2, OWNER, "Qwen: x", topic="other"))
+        a.run_turn(*got)
+        got2 = a.take_batch()                       # other's batch taken and running
+        a.handle(msg(3, OWNER, "Qwen: y", topic="third"))
+        a.handle(msg(4, OWNER, "Qwen: z", topic="other"))   # same as running: no note
+        self.assertEqual([m for m, _ in self.notes(a)], [2, 3])
+        a.run_turn(*got2)
+        got3 = a.take_batch()                       # "third" now running; "other" was answered
+        a.handle(msg(5, OWNER, "Qwen: again", topic="other"))
+        self.assertEqual([m for m, _ in self.notes(a)], [2, 3, 5])
+        a.run_turn(*got3); drain(a)
+        self.assertIsNone(a.running_key)
+
+    def test_the_stop_word_is_not_held_up(self):
+        a, got = self.busy()
+        a.handle(msg(2, OWNER, "hive stop qwen", topic="other"))
+        self.assertTrue(a.state.paused("qwen"))
+        self.assertEqual(self.notes(a), [])
+
+    def test_caught_up_messages_get_no_note(self):
+        a, got = self.busy()
+        a.handle(msg(2, OWNER, "Qwen: x", topic="other"), catching_up=True)
+        self.assertEqual(self.notes(a), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
