@@ -277,7 +277,7 @@ def claude_sandbox_problems(where, flat, workdir=None):
         return [f"{where} --settings must name a file, not inline JSON"]
     if not os.path.isabs(path):
         return [f"{where} --settings must be an absolute path: the bridge and the turn resolve relative ones differently"]
-    if isinstance(workdir, str) and _inside(path, os.path.expanduser(workdir)):
+    if isinstance(workdir, str) and workdir and _inside(path, os.path.expanduser(workdir)):
         return [f"{where} --settings file is inside the agent's workdir, where an order turn could rewrite it"]
     try:
         with open(path) as f:
@@ -333,7 +333,8 @@ def order_workdir_problems(where, workdir):
         return [f"{where}.workdir must be an absolute path for order turns"]
     if os.path.realpath(wd) in (os.path.realpath(os.path.expanduser("~")), "/"):
         return [f"{where}.workdir may not be the home directory or / for order turns"]
-    for keep in (os.path.dirname(os.path.abspath(__file__)), os.path.expanduser("~/.config"),
+    for keep in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.realpath(__file__)),
+                 os.path.expanduser("~/.config"),
                  os.path.expanduser("~/.ai"), os.path.expanduser("~/.claude")):
         if _inside(keep, wd) or _inside(wd, keep):
             return [f"{where}.workdir overlaps {keep}, which runs or configures things outside the sandbox"]
