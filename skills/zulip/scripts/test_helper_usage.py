@@ -38,6 +38,22 @@ class HelperUsage(unittest.TestCase):
         self.assertEqual(qw["rows"][0], ["today", "1 call · 0m 35s working"])
         self.assertEqual(qw["rows"][1], ["7 days", "2 calls (1 failed) · 2m 5s working"])
 
+    def test_tilde_and_odd_characters_in_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            odd = os.path.join(d, "a ?#b")
+            os.mkdir(odd)
+            db = os.path.join(odd, "s.db")
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE assistant_usage_events (session_id TEXT, created_at TEXT, total_nano_aiu INTEGER)")
+            con.execute("INSERT INTO assistant_usage_events VALUES ('a', 'not a time', 1), ('b', NULL, NULL)")
+            con.commit(); con.close()
+            env = dict(os.environ, HOME=odd)
+            out = subprocess.run([sys.executable, "-I", SCRIPT, "--copilot-db", "~/s.db", "--qwen-log", "~/none.tsv"],
+                                 capture_output=True, text=True, check=True, env=env)
+        got = json.loads(out.stdout)
+        self.assertEqual(got["sections"][0]["rows"][0], ["today", "0 turns · 0 model calls · 0.0 AI credits"])
+        self.assertEqual(len(got["sections"]), 1)
+
     def test_missing_sources_are_left_out(self):
         got = self.run_it("--copilot-db", "/nonexistent/x.db", "--qwen-log", "/nonexistent/q.tsv")
         self.assertEqual(got, {"sections": []})

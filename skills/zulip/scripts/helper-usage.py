@@ -19,6 +19,7 @@ import json
 import os
 import sqlite3
 import sys
+import urllib.parse
 
 DAY = 86400
 
@@ -42,7 +43,7 @@ def parse_time(text):
 def copilot(db, now):
     if not os.path.isfile(db):
         return None
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+    con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True, timeout=5)
     try:
         events = [(parse_time(c), s, n or 0) for c, s, n in
                   con.execute("SELECT created_at, session_id, total_nano_aiu FROM assistant_usage_events")]
@@ -90,6 +91,7 @@ def main(argv):
     p.add_argument("--label-copilot", default="Copilot")
     p.add_argument("--label-qwen", default="Qwen")
     a = p.parse_args(argv)
+    a.copilot_db, a.qwen_log = os.path.expanduser(a.copilot_db), os.path.expanduser(a.qwen_log)
     now = datetime.datetime.now().timestamp()
     sections = []
     for name, read, path in ((a.label_copilot, copilot, a.copilot_db), (a.label_qwen, qwen, a.qwen_log)):
