@@ -1105,6 +1105,25 @@ class UsageFormat(unittest.TestCase):
                     '{"limits": [{"used_percent": 1, "window_minutes": 300, "resets_at": 1e300}]}'):
             self.assertIsNone(zb.format_usage("codex", out, "X", self.NOW), out)
 
+    def test_tally_sections_become_one_message(self):
+        out = _json.dumps({"sections": [
+            {"name": "Server Copilot", "rows": [["today", "2 turns · 5 model calls · 6.1 AI credits"],
+                                                 ["7 days", "9 turns"], ["bad", 3]]},
+            {"name": "Qwen", "rows": [["today", "1 call"]]},
+            {"name": "Empty", "rows": []}]})
+        t = zb.format_usage("tally", out, "Helpers", self.NOW, "counts from this box")
+        self.assertIn("**Helpers** — as of", t)
+        self.assertIn("__Server Copilot__\n- today: 2 turns · 5 model calls · 6.1 AI credits\n- 7 days: 9 turns", t)
+        self.assertIn("__Qwen__\n- today: 1 call", t)
+        self.assertNotIn("Empty", t)
+        self.assertNotIn("bad", t)
+        self.assertTrue(t.endswith("*counts from this box*"))
+
+    def test_tally_with_nothing_readable_gives_nothing_to_post(self):
+        for out in ("{}", "[]", "garbage", '{"sections": []}', '{"sections": [{"name": "X", "rows": []}]}',
+                    '{"sections": "x"}', "null"):
+            self.assertIsNone(zb.format_usage("tally", out, "X", self.NOW), out)
+
     def test_a_bad_fraction_is_skipped_not_fatal(self):
         bad = _json.loads(AGY_OUT)
         bad["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = "lots"

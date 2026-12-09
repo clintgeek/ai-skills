@@ -75,7 +75,7 @@ USAGE_MIN_GAP = 1800           # seconds between usage posts for one bucket ...
 USAGE_MIN_TURNS = 3            # ... and this many turns of work since the last one
 USAGE_IDLE = 4 * 3600          # or the first turn after this long without one
 USAGE_TIMEOUT = 30             # a usage command that takes longer than this is abandoned
-USAGE_PARSERS = ("claude", "agy", "codex")
+USAGE_PARSERS = ("claude", "agy", "codex", "tally")
 WAIT_QUESTION_MAX = 140        # characters of an agent's question kept for the status endpoint
 STATUS_CLIENT_TIMEOUT = 5      # seconds a status client may take to send its request
 STATUS_TOKEN_MIN = 16          # characters; a shorter token is refused
@@ -1136,6 +1136,22 @@ def format_usage(parse, stdout, bucket, now, note=""):
                 note = f"plan: {data['plan']}" + (f" · {note}" if note else "")
     except (ValueError, AttributeError, TypeError, OverflowError, OSError):
         return None
+    if parse == "tally":                # the output of scripts/helper-usage.py: counts, not quota
+        try:
+            sections = json.loads(stdout).get("sections") or []
+            lines = []
+            for sec in sections:
+                good = [r for r in (sec.get("rows") or []) if isinstance(r, list) and len(r) == 2
+                        and all(isinstance(x, str) for x in r)]
+                if isinstance(sec.get("name"), str) and good:
+                    lines.append(f"__{sec['name']}__")
+                    lines += [f"- {a}: {b}" for a, b in good]
+        except (ValueError, AttributeError, TypeError):
+            return None
+        if not lines:
+            return None
+        stamp = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(now))
+        return "\n".join([f"**{bucket}** — as of {stamp}"] + lines + ([f"*{note}*"] if note else []))
     if not rows:
         return None
     stamp = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(now))
