@@ -43,6 +43,20 @@ class ModelFooter(unittest.TestCase):
         self.assertEqual(zb.model_footer(usage(**{"claude-sonnet-5-5": 700}), "claude-opus-5-5"),
                          "— also ran on: claude-sonnet-5-5")
 
+    def test_a_resumed_sessions_earlier_history_is_not_this_turns_work(self):
+        # the report counts the whole session: Fable did 44k before the switch, 0 since
+        out = usage(**{"claude-sonnet-5-5": 900, "claude-fable-5-2": 44000})
+        self.assertEqual(zb.model_footer(out, "claude-sonnet-5-5", {"claude-fable-5-2": 44000, "claude-sonnet-5-5": 300}), "")
+
+    def test_new_work_on_another_model_since_the_baseline_is_still_named(self):
+        out = usage(**{"claude-sonnet-5-5": 900, "claude-fable-5-2": 44500})
+        self.assertEqual(zb.model_footer(out, "claude-sonnet-5-5", {"claude-fable-5-2": 44000}),
+                         "— also ran on: claude-fable-5-2")
+
+    def test_usage_totals_reads_the_report(self):
+        self.assertEqual(zb.usage_totals(usage(**{"claude-sonnet-5-5": 12})), {"claude-sonnet-5-5": 12})
+        self.assertIsNone(zb.usage_totals("not json"))
+
     def test_no_model_asked_for_or_no_report_means_no_footer(self):
         self.assertEqual(zb.model_footer(usage(**{"claude-fable-5-2": 700}), None), "")
         self.assertEqual(zb.model_footer("not json", "claude-opus-5-5"), "")
@@ -76,6 +90,15 @@ class ModelFooter(unittest.TestCase):
         a = self._real({"claude-opus-5-5": 900})
         a.handle(msg(1, OWNER, "Qwen: plain")); drain(a)
         self.assertEqual(a.zulip.posts[-1][1], "the answer")
+
+    def test_a_resumed_session_names_only_the_new_turns_work(self):
+        a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 44000})
+        a.state.set_session(a.name, ("stream", "general", "chat"), "s1")
+        a.handle(msg(1, OWNER, "Qwen: first after the fix")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "the answer")        # no record of its history: stay quiet
+        a.handle(msg(2, OWNER, "Qwen: again")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "the answer")        # same totals: nothing new on Fable
+        self.assertEqual(a.state.usage_base(a.name, "s1")["claude-fable-5-2"], 44000)
 
     def test_an_agent_cannot_forge_or_hide_it(self):
         a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 2000}, reply="done")

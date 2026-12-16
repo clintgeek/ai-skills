@@ -892,31 +892,49 @@ def command_model(cmd):
     return None
 
 
-def model_footer(stdout_text, default_model):
-    """One line naming the models that did real work in a turn other than the
-    one the bridge asked for, or "" when there are none (Chef, #982). Read from
-    the program's own JSON report, never from the reply text, so an agent
-    cannot write it or leave it out. Claude Code's own small background calls
-    (haiku) are not work the reader needs to know about."""
-    if not default_model:
-        return ""
+def usage_totals(stdout_text):
+    """{model: output tokens} from the program's JSON report, or None when
+    there is no usable report. Claude Code's report counts the whole resumed
+    session, not just the turn that produced it."""
     try:
         usage = json.loads(stdout_text).get("modelUsage")
     except (ValueError, TypeError, AttributeError):
-        return ""
+        return None
     if not isinstance(usage, dict):
-        return ""
-    others = []
+        return None
+    totals = {}
     for key, row in usage.items():
         if not isinstance(row, dict):
             continue
         name = str(row.get("canonicalModel") or key)
-        if name == default_model or "haiku" in name.lower():
-            continue
         try:
-            out = int(row.get("outputTokens") or 0)
+            totals[name] = totals.get(name, 0) + int(row.get("outputTokens") or 0)
         except (TypeError, ValueError):
             continue
+    return totals
+
+
+def model_footer(stdout_text, default_model, baseline=None):
+    """One line naming the models that did real work in a turn other than the
+    one the bridge asked for, or "" when there are none (Chef, #982). Read from
+    the program's own JSON report, never from the reply text, so an agent
+    cannot write it or leave it out. Claude Code's own small background calls
+    (haiku) are not work the reader needs to know about.
+
+    The report counts a resumed session from its first turn, so `baseline`
+    (the totals the session had after its previous turn) is subtracted and
+    only this turn's work is judged. Without it, a session that once ran on
+    another model would name that model on every turn for good."""
+    if not default_model:
+        return ""
+    totals = usage_totals(stdout_text)
+    if totals is None:
+        return ""
+    others = []
+    for name, out in totals.items():
+        if name == default_model or "haiku" in name.lower():
+            continue
+        out -= int((baseline or {}).get(name) or 0)
         if out >= FOOTER_MIN_OUTPUT and name not in others:
             others.append(name)
     return ("— also ran on: " + ", ".join(sorted(others))) if others else ""
@@ -1918,6 +1936,20 @@ class State:
             self.data["board"] = {"message_id": message_id, "hash": digest}
             self._save()
 
+    def usage_base(self, name, session_id):
+        """The per-model output totals a session had after its last turn, or None."""
+        with self.lock:
+            return ((self.data.get("usage_base") or {}).get(name) or {}).get(session_id)
+
+    def set_usage_base(self, name, session_id, totals, keep=200):
+        with self.lock:
+            mine = self.data.setdefault("usage_base", {}).setdefault(name, {})
+            mine.pop(session_id, None)
+            mine[session_id] = dict(totals)
+            while len(mine) > keep:
+                mine.pop(next(iter(mine)))
+            self._save()
+
     def session_used(self, name, key):
         """When this conversation's session last ran a turn, or None if not recorded."""
         with self.lock:
@@ -2904,7 +2936,16 @@ class Agent:
             except OSError:
                 out_text = ""
         reply, session = extract_reply(conf.get("output", "stdout"), stdout, out_text, conf.get("json_keys") or {})
-        footer = model_footer(stdout, command_model(cmd)) if conf.get("output") == "json" else ""
+        footer = ""
+        if conf.get("output") == "json":
+            totals = usage_totals(stdout)
+            baseline = self.state.usage_base(self.name, session) if (totals is not None and session) else None
+            if baseline is None and values.get("session"):
+                footer = ""     # a resumed session with no record of its earlier turns: cannot tell this turn from the history
+            else:
+                footer = model_footer(stdout, command_model(cmd), baseline)
+            if totals is not None and session:
+                self.state.set_usage_base(self.name, session, totals)
         log(self.name, f"turn done, {len(reply)} characters" + (f"; {footer}" if footer else ""))
         return True, reply, session, footer
 
