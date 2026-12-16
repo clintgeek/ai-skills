@@ -1939,7 +1939,8 @@ class State:
     def usage_base(self, name, session_id):
         """The per-model output totals a session had after its last turn, or None."""
         with self.lock:
-            return ((self.data.get("usage_base") or {}).get(name) or {}).get(session_id)
+            got = ((self.data.get("usage_base") or {}).get(name) or {}).get(session_id)
+            return dict(got) if isinstance(got, dict) else None
 
     def set_usage_base(self, name, session_id, totals, keep=200):
         with self.lock:
@@ -2940,8 +2941,10 @@ class Agent:
         if conf.get("output") == "json":
             totals = usage_totals(stdout)
             baseline = self.state.usage_base(self.name, session) if (totals is not None and session) else None
-            if baseline is None and values.get("session"):
-                footer = ""     # a resumed session with no record of its earlier turns: cannot tell this turn from the history
+            resumed_same = (self.resumes(mode) and bool(values.get("session"))
+                            and (not session or session == values.get("session")))
+            if baseline is None and resumed_same:
+                footer = ""     # this turn resumed a session we have no record of: cannot tell it from the history
             else:
                 footer = model_footer(stdout, command_model(cmd), baseline)
             if totals is not None and session:

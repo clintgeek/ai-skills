@@ -67,17 +67,24 @@ class ModelFooter(unittest.TestCase):
         self.assertEqual(zb.command_model(["agy", "--model=gemini-x"]), "gemini-x")
         self.assertIsNone(zb.command_model(["claude", "-p"]))
 
-    def _real(self, models, reply="the answer"):
-        body = json.dumps({"result": reply, "session_id": "s1",
+    def _report(self, a, models, reply="the answer", session="s1"):
+        body = json.dumps({"result": reply, "session_id": session,
                            "modelUsage": {m: {"outputTokens": n} for m, n in models.items()}})
-        fd, path = tempfile.mkstemp(suffix=".json")
-        with os.fdopen(fd, "w") as f:
+        with open(a.report_path, "w") as f:
             f.write(body)   # a file: braces in a command template are placeholders
+
+    def _real(self, models, reply="the answer", resume=False, session="s1"):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
         prog = f"import sys; sys.stdin.read(); sys.stdout.write(open({path!r}).read())"
+        cmd = [sys.executable, "-c", prog, "--model", "claude-opus-5-5"]
+        if resume:
+            cmd.append(["--resume", "{session}"])
         a = make_agent(runner=None, workdir=tempfile.mkdtemp(), output="json",
                        json_keys={"reply": "result", "session": "session_id"},
-                       commands={"working": [sys.executable, "-c", prog, "--model", "claude-opus-5-5"],
-                                 "readonly": ["false"]})
+                       commands={"working": cmd, "readonly": ["false"]})
+        a.report_path = path
+        self._report(a, models, reply, session)
         a.runner = a._run_program
         return a
 
@@ -92,13 +99,28 @@ class ModelFooter(unittest.TestCase):
         self.assertEqual(a.zulip.posts[-1][1], "the answer")
 
     def test_a_resumed_session_names_only_the_new_turns_work(self):
-        a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 44000})
+        a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 44000}, resume=True)
         a.state.set_session(a.name, ("stream", "general", "chat"), "s1")
         a.handle(msg(1, OWNER, "Qwen: first after the fix")); drain(a)
         self.assertEqual(a.zulip.posts[-1][1], "the answer")        # no record of its history: stay quiet
         a.handle(msg(2, OWNER, "Qwen: again")); drain(a)
         self.assertEqual(a.zulip.posts[-1][1], "the answer")        # same totals: nothing new on Fable
         self.assertEqual(a.state.usage_base(a.name, "s1")["claude-fable-5-2"], 44000)
+        self._report(a, {"claude-opus-5-5": 1200, "claude-fable-5-2": 44500})
+        a.handle(msg(3, OWNER, "Qwen: design it")); drain(a)        # Fable did real work this turn
+        self.assertEqual(a.zulip.posts[-1][1], "the answer\n\n— also ran on: claude-fable-5-2")
+
+    def test_a_fresh_session_after_a_failed_resume_is_not_hidden(self):
+        a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 2000}, resume=True, session="s2")
+        a.state.set_session(a.name, ("stream", "general", "chat"), "s1")   # asked to resume s1, got s2
+        a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "the answer\n\n— also ran on: claude-fable-5-2")
+
+    def test_a_mode_that_does_not_resume_is_not_hidden(self):
+        a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 2000}, resume=False)
+        a.state.set_session(a.name, ("stream", "general", "chat"), "s1")   # a session exists, the command ignores it
+        a.handle(msg(1, OWNER, "Qwen: x")); drain(a)
+        self.assertEqual(a.zulip.posts[-1][1], "the answer\n\n— also ran on: claude-fable-5-2")
 
     def test_an_agent_cannot_forge_or_hide_it(self):
         a = self._real({"claude-opus-5-5": 900, "claude-fable-5-2": 2000}, reply="done")
