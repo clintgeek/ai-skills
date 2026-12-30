@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# fleet -- run jobs on the other machines, over plain SSH.
+#
+# There is no daemon, no queue and no token. A job is a tmux session on the
+# target machine plus a small directory (~/.fleet/jobs/<job>) holding its
+# command, its log and its exit code. If nothing is running, nothing can stall;
+# if this machine goes away, the job carries on and can be collected later.
+#
+# Nothing needs installing on the target except tmux: every remote step is a
+# script piped to `ssh <target> bash -s`.
+#
+# `ask` hands a written ticket to another vendor's CLI in that CLI's own
+# read-only mode, the same forms ai-battle uses for its challengers. There is
+# deliberately no mode here that lets a remote agent edit files or run commands
+# unattended: that would switch off the agent's own permission checks, and
+# whether to allow that is Chef's decision, not this script's.
+set -uo pipefail
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+AI_ROOT="${AI_ROOT:-$(cd "$SELF/../../.." && pwd -P)}"
+FLEET_CONF="${FLEET_CONF:-$AI_ROOT/local/fleet.conf}"
+KNOWN_AGENTS="claude codex copilot agy"
+
+# Same guard as every other entry point in this repo. As root, the SSH keys,
+# the host list and ~/.fleet would all be root's, and it would look like it
+# worked.
+source "$SELF/../../../lib/fs-helpers.sh"
+refuse_if_root || exit 1
+
+usage() {
+  cat <<'EOF'
+fleet -- run jobs on the other machines
+
+  fleet hosts                               who is reachable, and what is installed there
+  fleet run  <host> <job> [--dir D] -- <command...>
+                                            start a command in the background
+  fleet ask  <host> <agent> <job> [--dir D] [--model M] [--ticket FILE] [--dry-run]
+                                            hand a written ticket to an agent CLI,
+                                            read-only (ticket from FILE, else stdin)
+  fleet status [host...]                    every job and its state
+  fleet wait <host> <job> [--timeout S]     block until it ends; exits with its code
+  fleet tail <host> <job> [N]               last N lines of its output (default 40)
+  fleet out  <host> <job>                   all of its output
+  fleet kill <host> <job>                   stop it
+  fleet rm   <host> <job>                   forget a finished job
+  fleet attach <host> <job>                 watch it live (for a human at a terminal)
+  fleet sync                                pull ~/.ai on every host
+
+Hosts come from local/fleet.conf (one "name target" per line; target is an SSH
+destination, or the word local). Agents: claude codex copilot agy.
+
+A job name is lowercase letters, digits, - and _. One argument after -- is run
+as a shell line ('make test && make lint'); several are run as one command with
+its arguments kept exactly as given.
+
+`ask` is read-only: the agent can read and answer, not change anything. Exit
+codes from `wait`: the job's own code, 124 on timeout, 98 if the job vanished
+(the machine rebooted).
+EOF
+}
+
+die() { echo "fleet: $*" >&2; exit 2; }
+
+# ---------------------------------------------------------------- host list --
+
+need_conf() {
+  [[ -f "$FLEET_CONF" ]] || die "no host list at $FLEET_CONF -- copy skills/fleet/fleet.conf.example there and edit it"
+}
+
+all_hosts() { need_conf; awk '$1 !~ /^#/ && NF >= 2 { print $1 }' "$FLEET_CONF"; }
+
+target_of() {
+  need_conf
+  awk -v h="$1" '$1 !~ /^#/ && NF >= 2 && $1 == h { print $2; found = 1; exit } END { exit !found }' "$FLEET_CONF"
+}
+
+# on <host>: run the script on stdin there. Exit status is the script's.
+on() {
+  local target
+  target="$(target_of "$1")" || die "unknown host '$1' (known: $(all_hosts | tr '\n' ' '))"
+  if [[ "$target" == local ]]; then
+    bash -s
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout="${FLEET_SSH_TIMEOUT:-10}" "$target" bash -s
+  fi
+}
+
+# ------------------------------------------------------------ remote pieces --
+
+# Sent ahead of every remote script. FLEET_HOME, FLEET_TMUX_SOCKET and
+# FLEET_KEEP_PATH exist so the tests can run against a private directory, a
+# private tmux server and stand-in agent binaries.
+PRELUDE='set -u
+F="${FLEET_HOME:-$HOME/.fleet}"; J="$F/jobs"
+TM() { if [ -n "${FLEET_TMUX_SOCKET:-}" ]; then tmux -L "$FLEET_TMUX_SOCKET" "$@"; else tmux "$@"; fi; }
+state_of() {
+  if [ -f "$J/$1/exit" ]; then echo "done:$(cat "$J/$1/exit")"
+  elif TM has-session -t "=fleet-$1" 2>/dev/null; then echo running
+  else echo lost; fi
+}
+need_job() { [ -d "$J/$1" ] || { echo "fleet: no job named $1 on this host" >&2; exit 6; }; }
+'
+
+q() { printf '%q' "$1"; }
+
+valid_job() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad job name '$1' (lowercase letters, digits, - and _)"
+}
+
+# A heredoc delimiter that cannot appear in the text it wraps.
+delim_for() {
+  local d="FLEET_EOF_$RANDOM$RANDOM"
+  while [[ "$1" == *"$d"* ]]; do d="FLEET_EOF_$RANDOM$RANDOM"; done
+  echo "$d"
+}
+
+# start_job <host> <job> <dir> <body> [ticket-text]
+start_job() {
+  local host="$1" job="$2" dir="$3" body="$4" ticket="${5-}"
+  local bd td script
+  bd="$(delim_for "$body")"
+  script="$PRELUDE
+JOB=$(q "$job"); DIR=$(q "$dir")
+command -v tmux >/dev/null 2>&1 || { echo 'fleet: tmux is not installed on this host' >&2; exit 3; }
+D=\"\$J/\$JOB\"
+if [ -e \"\$D\" ]; then
+  echo \"fleet: job '\$JOB' already exists here (\$(state_of \"\$JOB\")); pick another name, or fleet rm it\" >&2; exit 4
+fi
+case \"\$DIR\" in '~') DIR=\"\$HOME\" ;; '~/'*) DIR=\"\$HOME/\${DIR#\\~/}\" ;; esac
+[ -d \"\$DIR\" ] || { echo \"fleet: no such directory on this host: \$DIR\" >&2; exit 5; }
+mkdir -p \"\$D\" && chmod 700 \"\$F\" \"\$D\"
+{ printf 'cd %q || exit 97\n' \"\$DIR\"; cat <<'$bd'
+$body
+$bd
+} > \"\$D/run.sh\"
+"
+  if [[ -n "$ticket" ]]; then
+    td="$(delim_for "$ticket")"
+    script+="cat > \"\$D/ticket.md\" <<'$td'
+$ticket
+$td
+"
+  fi
+  script+='date +%s > "$D/started"
+# Borrow the PATH of the user'"'"'s interactive login shell (nvm, ~/.local/bin),
+# which a bare tmux command would not have -- but only the PATH. Running the
+# job inside that shell put its greeting banner at the top of every log. The
+# exit code is written by rename so a reader never sees a half-written file.
+cat > "$D/wrap.sh" <<'"'"'WRAP'"'"'
+D="$1"
+P=""
+[ -n "${FLEET_KEEP_PATH:-}" ] || P="$("${SHELL:-/bin/bash}" -lic '"'"'printf "\n__FLEET_PATH__%s\n" "$PATH"'"'"' 2>/dev/null </dev/null | sed -n "s/^__FLEET_PATH__//p" | tail -1)"
+[ -n "$P" ] && export PATH="$P"
+FLEET_JOB_DIR="$D" bash "$D/run.sh" > "$D/log" 2>&1 < /dev/null
+echo $? > "$D/exit.tmp" && mv "$D/exit.tmp" "$D/exit"
+WRAP
+TM new-session -d -s "fleet-$JOB" "bash $(printf %q "$D/wrap.sh") $(printf %q "$D")" || { echo "fleet: tmux could not start the job" >&2; rm -rf "$D"; exit 7; }
+'
+  on "$host" <<<"$script" || return $?
+  echo "started $job on $host"
+}
+
+# -------------------------------------------------------------------- verbs --
+
+cmd_run() {
+  [[ $# -ge 2 ]] || die "usage: fleet run <host> <job> [--dir D] -- <command...>"
+  local host="$1" job="$2" dir='~' body
+  shift 2
+  valid_job "$job"
+  while [[ $# -gt 0 && "$1" != -- ]]; do
+    case "$1" in
+      --dir) [[ $# -ge 2 ]] || die "--dir needs a path"; dir="$2"; shift 2 ;;
+      *) die "unknown option '$1' (did you forget -- before the command?)" ;;
+    esac
+  done
+  [[ "${1-}" == -- ]] || die "put -- before the command"
+  shift
+  [[ $# -ge 1 ]] || die "no command given"
+  if [[ $# -eq 1 ]]; then body="$1"; else body="$(printf '%q ' "$@")"; fi
+  start_job "$host" "$job" "$dir" "$body"
+}
+
+# The read-only command line for one agent CLI. These match ai-battle's
+# challenger dispatch (THE_SPEC section 6, rule 6). The ticket is always a
+# file, never argv, except copilot, which takes a prompt only as an argument;
+# copilot's default non-interactive mode refuses tools that need approval.
+agent_body() {
+  local agent="$1" model="$2" m=""
+  local t='"$FLEET_JOB_DIR/ticket.md"'
+  [[ -n "$model" ]] && m=" --model $model"
+  case "$agent" in
+    claude)  echo "claude -p --permission-mode plan$m < $t" ;;
+    codex)   echo "codex exec --sandbox read-only --skip-git-repo-check$m - < $t" ;;
+    copilot) echo "copilot --no-color$m -p \"\$(cat $t)\"" ;;
+    agy)     echo "agy --mode plan --sandbox$m < $t" ;;
+    *) die "unknown agent '$agent' (known: $KNOWN_AGENTS)" ;;
+  esac
+}
+
+cmd_ask() {
+  [[ $# -ge 3 ]] || die "usage: fleet ask <host> <agent> <job> [--dir D] [--model M] [--ticket FILE] [--dry-run]"
+  local host="$1" agent="$2" job="$3" dir='~' model="" ticket_file="" dry=0 ticket body
+  shift 3
+  valid_job "$job"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dir)     [[ $# -ge 2 ]] || die "--dir needs a path"; dir="$2"; shift 2 ;;
+      --model)   [[ $# -ge 2 ]] || die "--model needs a name"; model="$2"; shift 2 ;;
+      --ticket)  [[ $# -ge 2 ]] || die "--ticket needs a file"; ticket_file="$2"; shift 2 ;;
+      --dry-run) dry=1; shift ;;
+      *) die "unknown option '$1'" ;;
+    esac
+  done
+  [[ -z "$model" || "$model" =~ ^[A-Za-z0-9._:/-]+$ ]] || die "bad model name '$model'"
+  body="$(agent_body "$agent" "$model")" || exit $?
+  if [[ "$dry" -eq 1 ]]; then echo "$body"; return 0; fi
+  if [[ -n "$ticket_file" ]]; then
+    [[ -f "$ticket_file" ]] || die "no such ticket file: $ticket_file"
+    ticket="$(cat "$ticket_file")"
+  else
+    [[ -t 0 ]] && die "no ticket: pass --ticket FILE or pipe the ticket in"
+    ticket="$(cat)"
+  fi
+  [[ -n "${ticket//[[:space:]]/}" ]] || die "the ticket is empty"
+  start_job "$host" "$job" "$dir" "$body" "$ticket"
+}
+
+cmd_status() {
+  local hosts host out
+  if [[ $# -gt 0 ]]; then hosts="$*"; else hosts="$(all_hosts)" || exit $?; fi
+  for host in $hosts; do
+    out="$(on "$host" 2>/dev/null <<<"$PRELUDE"'
+[ -d "$J" ] || exit 0
+now=$(date +%s)
+for d in "$J"/*/; do
+  [ -d "$d" ] || continue
+  n=$(basename "$d"); s=$(cat "$d/started" 2>/dev/null || echo "$now")
+  printf "%s\t%s\t%ss\t%s\n" "$n" "$(state_of "$n")" "$((now - s))" "$(sed -n 2p "$d/run.sh" 2>/dev/null | cut -c1-70)"
+done')" || { printf '%s\t(unreachable)\n' "$host"; continue; }
+    [[ -z "$out" ]] && { printf '%s\t(no jobs)\n' "$host"; continue; }
+    while IFS= read -r line; do printf '%s\t%s\n' "$host" "$line"; done <<<"$out"
+  done
+}
+
+# job_script <host> <job> <remote-snippet>: run a snippet with JOB and D set.
+job_script() {
+  local host="$1" job="$2" snippet="$3"
+  valid_job "$job"
+  on "$host" <<<"$PRELUDE
+JOB=$(q "$job"); need_job \"\$JOB\"; D=\"\$J/\$JOB\"
+$snippet"
+}
+
+cmd_tail() {
+  [[ $# -ge 2 ]] || die "usage: fleet tail <host> <job> [N]"
+  local n="${3:-40}"
+  [[ "$n" =~ ^[0-9]+$ ]] || die "N must be a number"
+  job_script "$1" "$2" "tail -n $n \"\$D/log\" 2>/dev/null; echo \"-- \$(state_of \"\$JOB\")\" >&2"
+}
+
+cmd_out() {
+  [[ $# -eq 2 ]] || die "usage: fleet out <host> <job>"
+  job_script "$1" "$2" 'cat "$D/log" 2>/dev/null'
+}
+
+cmd_wait() {
+  [[ $# -ge 2 ]] || die "usage: fleet wait <host> <job> [--timeout S]"
+  local host="$1" job="$2" timeout=600
+  shift 2
+  if [[ "${1-}" == --timeout ]]; then
+    [[ "${2-}" =~ ^[0-9]+$ ]] || die "--timeout needs a number of seconds"
+    timeout="$2"
+  elif [[ $# -gt 0 ]]; then die "unknown option '$1'"; fi
+  job_script "$host" "$job" "end=\$(( \$(date +%s) + $timeout ))
+while :; do
+  s=\$(state_of \"\$JOB\")
+  case \"\$s\" in
+    done:*) echo \"\$JOB: exit \${s#done:}\" >&2; exit \"\${s#done:}\" ;;
+    lost)   sleep 1; s=\$(state_of \"\$JOB\")
+            case \"\$s\" in done:*) continue ;; lost) echo \"\$JOB: lost (no session, no exit code)\" >&2; exit 98 ;; esac ;;
+  esac
+  [ \"\$(date +%s)\" -ge \"\$end\" ] && { echo \"\$JOB: still running after ${timeout}s\" >&2; exit 124; }
+  sleep 2
+done"
+}
+
+cmd_kill() {
+  [[ $# -eq 2 ]] || die "usage: fleet kill <host> <job>"
+  job_script "$1" "$2" 'TM kill-session -t "=fleet-$JOB" 2>/dev/null
+[ -f "$D/exit" ] || echo 143 > "$D/exit"
+echo "$JOB: $(state_of "$JOB")"'
+}
+
+cmd_rm() {
+  [[ $# -eq 2 ]] || die "usage: fleet rm <host> <job>"
+  job_script "$1" "$2" 'if [ "$(state_of "$JOB")" = running ]; then echo "fleet: $JOB is still running; kill it first" >&2; exit 8; fi
+rm -rf "$D"; echo "$JOB: removed"'
+}
+
+cmd_attach() {
+  [[ $# -eq 2 ]] || die "usage: fleet attach <host> <job>"
+  local target
+  valid_job "$2"
+  target="$(target_of "$1")" || die "unknown host '$1'"
+  if [[ "$target" == local ]]; then exec tmux attach -t "=fleet-$2"
+  else exec ssh -t "$target" tmux attach -t "=fleet-$2"; fi
+}
+
+cmd_hosts() {
+  local host target out
+  for host in $(all_hosts); do
+    target="$(target_of "$host")"
+    out="$(on "$host" 2>/dev/null <<'EOS'
+# The marker keeps a login banner (neofetch and friends) out of the answer.
+agents="$("${SHELL:-/bin/bash}" -lic 'printf "\n__FLEET__"; for t in claude codex copilot agy; do command -v "$t" >/dev/null 2>&1 && printf "%s " "$t"; done; echo' 2>/dev/null </dev/null | sed -n 's/^__FLEET__//p' | tail -1)"
+tm=no; command -v tmux >/dev/null 2>&1 && tm=yes
+ai="$(git -C "$HOME/.ai" log -1 --format='%h' 2>/dev/null || echo none)"
+printf 'tmux=%s  ~/.ai=%s  agents: %s\n' "$tm" "$ai" "${agents:-none}"
+EOS
+)" || out="UNREACHABLE"
+    printf '%-8s %-18s %s\n' "$host" "$target" "$out"
+  done
+}
+
+cmd_sync() {
+  local host out
+  for host in $(all_hosts); do
+    out="$(on "$host" 2>&1 <<'EOS'
+cd "$HOME/.ai" 2>/dev/null || { echo "no ~/.ai here"; exit 0; }
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "NOT PULLED: uncommitted changes ($(git log -1 --format=%h))"; exit 0
+fi
+if ! msg="$(git pull -q --ff-only 2>&1)"; then echo "NOT PULLED: $(echo "$msg" | tail -1)"; exit 0; fi
+git log -1 --format='%h %s'
+EOS
+)" || out="UNREACHABLE"
+    printf '%-8s %s\n' "$host" "$out"
+  done
+}
+
+main() {
+  local verb="${1-}"
+  [[ $# -gt 0 ]] && shift
+  case "$verb" in
+    run) cmd_run "$@" ;;
+    ask) cmd_ask "$@" ;;
+    status) cmd_status "$@" ;;
+    wait) cmd_wait "$@" ;;
+    tail) cmd_tail "$@" ;;
+    out) cmd_out "$@" ;;
+    kill) cmd_kill "$@" ;;
+    rm) cmd_rm "$@" ;;
+    attach) cmd_attach "$@" ;;
+    hosts) cmd_hosts ;;
+    sync) cmd_sync ;;
+    ""|-h|--help|help) usage ;;
+    *) die "unknown command '$verb' (try: fleet help)" ;;
+  esac
+}
+
+main "$@"

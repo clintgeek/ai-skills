@@ -42,3 +42,13 @@ ai-battle-report-*.md
 
 # Python bytecode
 __pycache__/
+
+# Machine-local facts (fleet hosts, what this machine is for). Never committed:
+# hostnames and sudo notes do not belong on GitHub, and they differ per machine.
+local/
+
+# Skills that vendor apps drop into the shared skills root because their own
+# skills path is a symlink into this repo. Not ours to version.
+skills/synced/
+skills/.system/
+skills/.trash/

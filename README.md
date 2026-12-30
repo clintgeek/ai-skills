@@ -71,7 +71,7 @@ After a successful install, immediately run `hotwire <tool>`.
 devin skills list
 ```
 
-You should see `ai-battle`, `ai-setup`, `machine-setup`, `spec-builder`, and `ui-design` from this repo, plus whatever `.agents` skills are present on the system.
+You should see `ai-battle`, `ai-list`, `ai-setup`, `fleet`, `machine-setup`, `spec-builder`, and `ui-design` from this repo, plus whatever `.agents` skills are present on the system.
 
 ### 6. Leave the human a report
 
@@ -195,6 +195,11 @@ BS_DRY_RUN=1 /bin/sh -c '. ~/.ai/lib/bootstrap.sh; bs_bootstrap'
   - `SKILL.md` — the bootstrap contract, plus how to do app setup conversationally.
   - `scripts/machine-setup` — POSIX `sh` bootstrapper (brew, zsh, bash, repos, CLIs).
   - `repos.conf` — the repos to clone on a new machine. Committed, so it travels.
+- `skills/fleet/` — run jobs on your other machines over SSH; read-only tickets to other vendors' CLIs.
+  - `SKILL.md` — how an assistant uses it.
+  - `scripts/fleet` — the tool. No daemon; the target needs only tmux.
+  - `fleet.conf.example` — copy to `local/fleet.conf` and list your hosts.
+- `local/` — ignored by git. This machine's `fleet.conf` and `FLEET.md` (which machines exist and what each is for).
 - `skills/spec-builder/` — find or build a human-owned spec.
 - `skills/ui-design/` — frontend/UI design skill.
 - `LICENSE` — MIT.

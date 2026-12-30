@@ -14,8 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install zsh and dash
-        run: sudo apt-get update -qq && sudo apt-get install -y zsh dash
+      - name: Install zsh, dash and tmux
+        run: sudo apt-get update -qq && sudo apt-get install -y zsh dash tmux
 
       # CI runs the suites and nothing else. Inline steps used to duplicate
       # assertions that also lived in a suite, which meant a check could only be
@@ -40,3 +40,6 @@ jobs:
 
       - name: machine-setup suite
         run: ./lib/tests/machine_setup_test.sh
+
+      - name: fleet suite
+        run: ./lib/tests/fleet_test.sh

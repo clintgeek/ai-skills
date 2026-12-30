@@ -65,12 +65,21 @@ Repo-root `lib/` holds helper scripts shared across skills (as opposed to `skill
 - `lib/report-check.sh` — validates that an ai-battle challenger actually produced a review. Exit 4 for empty, trivial, findings-free, or permission-blocked output; a loud warning for a report truncated short of its own claimed finding count. Exists because the runner twice reported success over a report containing nothing.
 - `lib/tests/repo_test.sh` — repo-wide invariants: every tracked shell script parses (POSIX files under `dash`, not `bash -n`, which accepts `[[ ]]` and proves nothing), every skill has a `SKILL.md` with matching frontmatter, and every skill sits where a hotwired tool looks for it. These were inline CI steps; a check you cannot run before pushing is a slow way to learn something a suite tells you in a second.
 - `lib/tests/assert.sh` — shared assertion helpers, and the reason they exist: nine assertions in one session could not fail. `check_control` refuses a check whose control also passes; `code_of` strips comments and quoted spans before searching a file for a construct it documents avoiding; `read_lines_into` replaces `mapfile`, which is bash 4+ and silently yields an empty array on macOS's bash 3.2, skipping whatever loop depended on it.
-- `lib/tests/` — `spec_builder_test.sh`, `bootstrap_test.sh`, `machine_setup_test.sh`, `report_check_test.sh`, and `fs_helpers_test.sh`. All five run in CI.
+- `lib/tests/` — `spec_builder_test.sh`, `bootstrap_test.sh`, `machine_setup_test.sh`, `report_check_test.sh`, `fs_helpers_test.sh`, and `fleet_test.sh`. All six run in CI.
 - `lib/bootstrap.sh` — the shared machine bootstrapper, and the only file in the repo that is deliberately POSIX `sh`: it runs *before* the shells it installs are known to exist, so it cannot use them. Guarantees, in dependency order, Homebrew on macOS (Apple ships no package manager), zsh, a bash 4+ (for `ai-tools.sh`'s associative arrays), and zsh as the login shell. Consumers: `skills/machine-setup/scripts/machine-setup` (which IS the bootstrapper's product), plus thin `#!/bin/sh` wrappers that re-exec a bash script — `skills/ai-setup/scripts/ai-setup`, `skills/ai-battle/scripts/ai-battle`. Honors `BS_ASSUME_YES` (the caller's `--yes`), `BS_DRY_RUN`, `BS_NO_CHSH`, and `BS_ZSH_PREFER` (`system` | `path`). Mutates nothing without consent; tested by `lib/tests/bootstrap_test.sh`. Under `BS_DRY_RUN` the `BS_ZSH`/`BS_BASH` paths stay **empty** rather than being guessed — nothing was installed, so there is no path — and `bs_exec_bash` refuses instead of `exec`ing something absent. `refuse_if_root` is sourced here (via `REPO_ROOT`) and called first in both `bs_bootstrap` and `bs_exec_bash`, because `bs_exec_bash` *installs* software and the guard previously lived only in the re-exec'd script — so `sudo ai-setup --yes` installed Homebrew and wrote root's `.zprofile` before refusing. Escalation goes through `BS_SUDO`, which is `sudo -n` when there is no terminal, so an unattended run on a password-required box fails fast instead of hanging on an unanswerable prompt; `bs_check_sudo` warns about that up front rather than mid-install. Note `--dry-run` on a *skill* is deliberately NOT mapped to `BS_DRY_RUN`: those are different scopes, and an inner flag should not gain the power to change what gets installed.
 - `lib/spec_builder.sh` — spec discovery (`find`), scaffolding (`build`), and find-or-scaffold (`ensure`). Scaffolds a DRAFT `TICKET-SPEC.md` pre-filled with neutral git evidence (branch, commits, diffstat, ticket IDs) and TODO requirement sections that must be filled from the original ticket/request — never reverse-engineered from the code. It writes an EMPTY skeleton — the interview is a conversation, per `skills/spec-builder/SKILL.md`. Consumers: `ai-battle`, and the `spec-builder` skill — a thin wrapper that makes the find→interview→write flow directly invocable as `/spec-builder` (any skill needing a spec should source the lib rather than copying the logic).
 - `lib/SPEC_INTERVIEW.md` — the spec interview protocol. The interview is a CONVERSATION; there is no flag for it. The agent interrogates the human section by section (proposing candidates only from the ticket/request/conversation, never the diff), writes the confirmed answers into the spec, deletes the DRAFT banner, and gets sign-off. Covers ticket-less repos, where the requesting conversation is the ticket: quote the original ask, confirm builder inferences explicitly, and capture the spec when the ask lands rather than at review time.
 
-### 2.5 Hotwiring
+### 2.5 Fleet
+
+`skills/fleet/scripts/fleet` runs jobs on the user's other machines over plain SSH. It replaced an earlier design built on a chat server and a bridge daemon on every machine (removed 2026-12-29; preserved under the `hive-v1-final` tag), which stalled, dropped messages and needed constant tending. The replacement has no daemon, no queue and no token:
+
+- A job is a tmux session on the target plus `~/.fleet/jobs/<job>/` holding `run.sh`, `log` and `exit`. Every remote step is a script piped to `ssh <target> bash -s`, so the target needs tmux and nothing else.
+- Hosts come from `local/fleet.conf` (`name target` per line; `local` means this machine). `local/` is ignored by git: hostnames and access notes differ per machine and stay off GitHub. `local/FLEET.md` describes the machines in prose for the agent, and the laws tell it to read that file at session start.
+- `fleet ask` hands a ticket to another vendor's CLI in that CLI's read-only mode, the same forms as rule 6 in section 6. There is no unattended write mode; adding one means switching an agent's permission checks off and is the owner's decision.
+- `fleet sync` pulls `~/.ai` on every host, so the copies cannot drift apart unnoticed.
+
+### 2.6 Hotwiring
 
 "Hotwiring" means replacing a tool's global skill directory and laws file with symlinks to the shared `~/.ai` and `~/.ai/laws/global_rules.md`.
 
@@ -88,11 +97,11 @@ Before replacing anything, `ai-setup` moves the existing path to `<path>.bak-<ti
 ├── LICENSE
 ├── README.md
 ├── DOCS/
-│   ├── THE_SPEC.md
-│   └── TICKET-SPEC.md
+│   └── THE_SPEC.md
 ├── laws/
 │   ├── THE_SAGE_LAWS.md
 │   └── global_rules.md -> THE_SAGE_LAWS.md
+├── local/                         (ignored by git: this machine's fleet.conf and FLEET.md)
 ├── lib/
 │   ├── bootstrap.sh
 │   ├── fs-helpers.sh
@@ -100,11 +109,17 @@ Before replacing anything, `ai-setup` moves the existing path to `<path>.bak-<ti
 │   ├── SPEC_INTERVIEW.md
 │   └── tests/
 │       ├── bootstrap_test.sh
+│       ├── fleet_test.sh
 │       ├── machine_setup_test.sh
 │       └── spec_builder_test.sh
 ├── skills/
 │   ├── spec-builder/
 │   │   └── SKILL.md
+│   ├── fleet/
+│   │   ├── SKILL.md
+│   │   ├── fleet.conf.example
+│   │   └── scripts/
+│   │       └── fleet              (bash; jobs on other machines over SSH)
 │   ├── ai-battle/
 │   │   ├── SKILL.md
 │   │   └── scripts/
@@ -135,11 +150,11 @@ Before replacing anything, `ai-setup` moves the existing path to `<path>.bak-<ti
 ├── LICENSE
 ├── README.md
 ├── DOCS/
-│   ├── THE_SPEC.md
-│   └── TICKET-SPEC.md
+│   └── THE_SPEC.md
 ├── laws/
 │   ├── THE_SAGE_LAWS.md
 │   └── global_rules.md -> THE_SAGE_LAWS.md
+├── local/                         (ignored by git: this machine's fleet.conf and FLEET.md)
 ├── lib/
 │   ├── bootstrap.sh
 │   ├── fs-helpers.sh
@@ -147,11 +162,17 @@ Before replacing anything, `ai-setup` moves the existing path to `<path>.bak-<ti
 │   ├── SPEC_INTERVIEW.md
 │   └── tests/
 │       ├── bootstrap_test.sh
+│       ├── fleet_test.sh
 │       ├── machine_setup_test.sh
 │       └── spec_builder_test.sh
 ├── skills/
 │   ├── spec-builder/
 │   │   └── SKILL.md
+│   ├── fleet/
+│   │   ├── SKILL.md
+│   │   ├── fleet.conf.example
+│   │   └── scripts/
+│   │       └── fleet              (bash; jobs on other machines over SSH)
 │   ├── ai-battle/
 │   │   ├── SKILL.md
 │   │   └── scripts/
@@ -301,6 +322,8 @@ A "no" in `Known` means the path has not been verified on a real install. Use `h
 5. **Prompt size guards.** `ai-battle` refuses to pass >100KB prompts via argv to tools that cannot accept stdin or files.
 6. **Challengers run read-only.** Devin `--permission-mode auto` (read-only tools only), Claude `--permission-mode plan`, AGY `--mode plan --sandbox`, Codex `exec --sandbox read-only`. Never loosen these — the diff is untrusted input.
 7. **No battles against empty specs.** A missing spec is scaffolded as a DRAFT and the battle exits for the builder to fill in real requirements — before challenger selection, so the scaffold happens even with no eligible opponent installed; unfilled DRAFT scaffolds are refused, spec-less `--dry-run` included; `--no-spec` is the only opt-out and warns loudly.
+8. **Fleet tickets run read-only too.** `fleet ask` uses the same read-only forms as rule 6, and `lib/tests/fleet_test.sh` fails if any agent command gains a flag that switches permission checks off.
+9. **Machine facts stay local.** `local/` is ignored; nothing that names a host or describes its access is committed.
 
 ---
 
@@ -367,7 +390,7 @@ The challenger must be a different model family to catch the builder's blind spo
 
 - Promote more tools from `KNOWN=0` to `KNOWN=1` after real install tests.
 - Add CI that validates every `SKILL.md` has required frontmatter.
-- Add `ai-setup.sh sync` to pull the repo and re-hotwire in one command.
+- Add `ai-setup.sh sync` to pull the repo and re-hotwire in one command (`fleet sync` now does the pull half across machines).
 - Consider a `~/.ai/laws` repo separate from skills for users who want versioned rules.
 - ~~Add `TICKET-SPEC.md` template for battles that target a single feature.~~ Done: `lib/spec_builder.sh`.
 

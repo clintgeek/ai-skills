@@ -1,0 +1,13 @@
+# Fleet host list. Copy to ~/.ai/local/fleet.conf (ignored by git) and edit.
+#
+#   name    target
+#
+# name    what you type:  fleet run <name> ...
+# target  an SSH destination (anything `ssh <target>` accepts, so aliases from
+#         ~/.ssh/config work), or the word  local  for the machine you are on.
+#
+# Keep real hostnames out of the committed example.
+
+here      local
+spare     spare-box
+homelab   me@homelab.example

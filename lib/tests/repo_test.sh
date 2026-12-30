@@ -54,7 +54,11 @@ echo "== every skill is loadable =="
 # A skill with no SKILL.md, or one missing frontmatter, is invisible to every
 # tool wired to this repo — and silently so.
 missing=""
-read_lines_into SKILL_DIRS < <(find skills -maxdepth 1 -mindepth 1 -type d | sort)
+# Tracked directories only. Vendor apps drop their own bundles into the shared
+# skills root (skills/synced, skills/.system) because their skills path is a
+# symlink into this repo; those are gitignored and are not ours to judge. A
+# tracked directory with no SKILL.md is still caught.
+read_lines_into SKILL_DIRS < <(git ls-files skills | cut -d/ -f1,2 | sort -u)
 assert "found skills to check (${#SKILL_DIRS[@]})" $([[ ${#SKILL_DIRS[@]} -ge 4 ]] && echo 0 || echo 1)
 for d in ${SKILL_DIRS[@]+"${SKILL_DIRS[@]}"}; do
   f="$d/SKILL.md"
